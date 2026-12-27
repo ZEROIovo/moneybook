@@ -23,6 +23,7 @@ services/backup.py — 整库 + 附件备份 / 还原（ADR-009）
 """
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -39,6 +40,7 @@ ATTACHMENTS_MEMBER = "moneybook_attachments"
 MANIFEST_MEMBER = "manifest.json"
 MARKER_NAME = ".restore-in-progress"
 DB_TMP_SUFFIX = ".restore.tmp"
+MARKER_VERSION = 2
 
 APP_ID = "com.moneybook.desktop"
 
@@ -52,6 +54,8 @@ DATA_LOCK = threading.RLock()
 _WINDOWS_RESERVED = ({"CON", "PRN", "AUX", "NUL"}
                      | {"COM%d" % i for i in range(1, 10)}
                      | {"LPT%d" % i for i in range(1, 10)})
+
+logger = logging.getLogger("moneybook.backup")
 
 
 class RestoreError(RuntimeError):
@@ -260,6 +264,69 @@ def _trusted_path(path, data_dir):
         return False
 
 
+def _replace_dir(src, dst, run_id):
+    """恢复附件目录：优先直接 replace；目录不可覆盖时把当前目录移开保留。"""
+    try:
+        os.replace(src, dst)
+    except OSError:
+        if os.path.isdir(dst):
+            aside = dst + ".restore-failed." + str(run_id or "unknown")
+            os.replace(dst, aside)
+        os.replace(src, dst)
+
+
+def _finish_recovery(data, marker, db_path, attachments_dir, data_dir):
+    """清理本事务临时文件与 marker；marker 删除失败必须报错。"""
+    work = data.get("work")
+    if isinstance(work, str) and work:
+        try:
+            temp_root = os.path.abspath(tempfile.gettempdir())
+            if os.path.commonpath([os.path.abspath(work), temp_root]) == temp_root:
+                _cleanup_path(work)
+        except ValueError:
+            pass
+    for key in ("db_tmp", "att_tmp"):
+        value = data.get(key)
+        if _trusted_path(value, data_dir):
+            _cleanup_path(value)
+    _cleanup_path(db_path + DB_TMP_SUFFIX)
+    _cleanup_path(attachments_dir + DB_TMP_SUFFIX)
+    _remove_strict(marker)
+
+
+def _recover_legacy(data, marker, db_path, attachments_dir, data_dir):
+    """兼容 5ebce89 旧 marker（无 run_id / flags）：按稳定 .bak 回滚。"""
+    phase = data.get("phase")
+    if phase in ("switching", "attachments"):
+        db_bak = data.get("db_bak")
+        if not _trusted_path(db_bak, data_dir):
+            db_bak = db_path + ".bak"
+        if os.path.exists(db_bak):
+            os.replace(db_bak, db_path)
+            _remove_sidecars(db_path)
+        elif not os.path.exists(db_path):
+            raise RestoreError(
+                "旧版还原标记中断：稳定备份不存在且主库缺失，请人工恢复（marker: %s）"
+                % marker)
+        else:
+            logger.warning("旧版还原标记：未找到 %s，主库存在，仅清理标记", db_bak)
+
+        att_bak = data.get("attachments_bak")
+        if not _trusted_path(att_bak, data_dir):
+            att_bak = attachments_dir + ".bak"
+        if os.path.isdir(att_bak):
+            _replace_dir(att_bak, attachments_dir, data.get("run_id"))
+        elif not os.path.isdir(attachments_dir):
+            raise RestoreError(
+                "旧版还原标记中断：附件备份不存在且附件目录缺失，请人工恢复（marker: %s）"
+                % marker)
+        else:
+            logger.warning("旧版还原标记：未找到 %s，附件目录存在，仅清理标记", att_bak)
+
+    _finish_recovery(data, marker, db_path, attachments_dir, data_dir)
+    return True
+
+
 def _recover_locked(db_path, attachments_dir):
     """按 marker 记录执行恢复；只碰本事务路径，不猜旧 .bak。"""
     marker = marker_path(db_path)
@@ -283,41 +350,47 @@ def _recover_locked(db_path, attachments_dir):
         return True
 
     data_dir = os.path.dirname(os.path.abspath(db_path))
+    legacy = ("marker_version" not in data and "run_id" not in data
+              and "db_renamed" not in data and "att_renamed" not in data)
+    if legacy:
+        return _recover_legacy(data, marker, db_path, attachments_dir, data_dir)
+
     phase = data.get("phase")
     if phase in ("switching", "attachments"):
         db_bak = data.get("db_bak")
-        if data.get("db_renamed") and _trusted_path(db_bak, data_dir) and os.path.exists(db_bak):
-            os.replace(db_bak, db_path)          # 直接覆盖，不先删当前库
-            _remove_sidecars(db_path)
+        db_renamed = bool(data.get("db_renamed"))
+        if db_renamed and not (_trusted_path(db_bak, data_dir) and os.path.exists(db_bak)):
+            if not os.path.exists(db_path):
+                raise RestoreError(
+                    "还原中断：主库与本次唯一备份均缺失，禁止新建空库，请人工恢复（marker: %s）"
+                    % marker)
+            # 主库仍在：不猜测、不清理，保留唯一 bak 路径与 marker 待人工检查
+            logger.warning(
+                "还原恢复跳过：db_renamed=True 但唯一备份缺失（%s）；保留 marker", db_bak)
+            return True
 
         att_bak = data.get("attachments_bak")
-        if (data.get("att_renamed") and _trusted_path(att_bak, data_dir)
-                and os.path.isdir(att_bak)):
-            try:
-                os.replace(att_bak, attachments_dir)   # 先尝试直接覆盖
-            except OSError:
-                if os.path.isdir(attachments_dir):
-                    # 目录无法直接覆盖：把当前（新）目录移开保留，再把旧目录换回
-                    aside = (attachments_dir + ".restore-failed."
-                             + str(data.get("run_id") or "unknown"))
-                    os.replace(attachments_dir, aside)
-                os.replace(att_bak, attachments_dir)
+        att_renamed = bool(data.get("att_renamed"))
+        if att_renamed and not (_trusted_path(att_bak, data_dir) and os.path.isdir(att_bak)):
+            if not os.path.isdir(attachments_dir):
+                raise RestoreError(
+                    "还原中断：附件目录与本次唯一备份均缺失，请人工恢复（marker: %s）"
+                    % marker)
+            logger.warning(
+                "还原恢复跳过：att_renamed=True 但唯一附件备份缺失（%s）；保留 marker", att_bak)
+            return True
 
-    work = data.get("work")
-    if isinstance(work, str) and work:
-        try:
-            temp_root = os.path.abspath(tempfile.gettempdir())
-            if os.path.commonpath([os.path.abspath(work), temp_root]) == temp_root:
-                _cleanup_path(work)
-        except ValueError:
-            pass
-    for key in ("db_tmp", "att_tmp"):
-        value = data.get(key)
-        if _trusted_path(value, data_dir):
-            _cleanup_path(value)
-    _cleanup_path(db_path + DB_TMP_SUFFIX)
-    _cleanup_path(attachments_dir + DB_TMP_SUFFIX)
-    _remove_strict(marker)
+        if db_renamed:
+            os.replace(db_bak, db_path)          # 直接覆盖，不先删当前库
+            _remove_sidecars(db_path)
+            data["db_renamed"] = False           # 记录进度，失败重试时不再要求已消费的 bak
+            _write_marker(marker, data)
+        if att_renamed:
+            _replace_dir(att_bak, attachments_dir, data.get("run_id"))
+            data["att_renamed"] = False
+            _write_marker(marker, data)
+
+    _finish_recovery(data, marker, db_path, attachments_dir, data_dir)
     return True
 
 
@@ -521,6 +594,7 @@ def _restore_backup_locked(src_path, db_path, attachments_dir, schema_version, m
             checkpoint_truncate(db_path)
 
         _write_marker(marker, {
+            "marker_version": MARKER_VERSION,
             "run_id": run_id,
             "phase": "prepared",
             "db_renamed": False,

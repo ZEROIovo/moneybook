@@ -143,7 +143,7 @@ moneybook/
 | `moneybook_attachments.bak/` | 上一次成功还原前的附件目录 |
 | `moneybook_attachments.bak.<run_id>/` | 还原切换期间的本次唯一附件备份 |
 | `moneybook_attachments.restore.tmp/` | 还原临时附件目录（同卷，最后一次 rename） |
-| `.restore-in-progress` | 还原 marker（run_id / phase / db_renamed / att_renamed / 本事务路径） |
+| `.restore-in-progress` | 还原 marker（`marker_version=2` / run_id / phase / db_renamed / att_renamed / 本事务路径）；兼容 5ebce89 旧 marker（无 run_id/flags，按稳定 `.bak` 回滚） |
 | `*.restore-failed.<run_id>` | 恢复时被替换下来的新附件目录（保留待查，不静默删） |
 | `moneybook-backup-YYYYMMDD-HHMM.zip` | `db.backup_to()` 缺省备份名 |
 
@@ -196,6 +196,9 @@ SQLite 无法直接修改约束，迁移在事务内重建表（复制全部行�
 5. 任一步失败立即回滚；`.bak` 清理失败会显式报错，不静默吞。进程被杀时，
    下次 `db.init_db()` 只按 marker 记录的本事务路径与标志恢复，**不会误用旧 `.bak`**；
    marker 损坏/为空时：主库存在则只清理 marker，主库缺失则明确报错。
+   若标志为真但对应唯一备份缺失：主库/附件目录也缺失 → 抛错且不新建空库；
+   主库/附件目录仍在 → 仅 warning 并保留唯一备份路径与 marker，等待人工处理。
+   旧版 marker（无 `run_id`/flags）按 phase 与稳定 `.bak` 回滚；备份缺失且主库缺失同样抛错。
 
 ### 7.4 并发与进程内互斥
 

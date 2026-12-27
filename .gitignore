@@ -4,6 +4,8 @@
 *.db-shm
 *.db.bak
 *.bak
+moneybook.db.bak.*
+moneybook_attachments.bak.*
 # 附件 / 素材目录（凭证图片、小窗暂存上传素材等隐私数据）
 .attachments/
 moneybook_attachments/

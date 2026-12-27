@@ -731,6 +731,103 @@ class RobustnessTests(unittest.TestCase):
                 thread.join(5)
             self.assertEqual(file_sha256(db.DB_PATH), before)
 
+    def test_missing_db_and_unique_backup_raises_without_empty_db(self):
+        with Sandbox():
+            db.init_db()
+            marker = backup_service.marker_path(db.DB_PATH)
+            with open(marker, "w", encoding="utf-8") as f:
+                json.dump({
+                    "marker_version": 2, "run_id": "r1", "phase": "switching",
+                    "db_renamed": True, "att_renamed": False,
+                    "db_bak": db.DB_PATH + ".bak.r1",
+                    "attachments_bak": db.ATTACHMENTS_DIR + ".bak.r1",
+                }, f)
+            os.remove(db.DB_PATH)                 # 主库缺失 + 唯一备份也不存在
+
+            with self.assertRaises(backup_service.RestoreError):
+                db.init_db()
+            self.assertFalse(os.path.exists(db.DB_PATH), "不得新建空库")
+            self.assertTrue(os.path.exists(marker))
+
+    def test_missing_unique_backup_but_live_db_keeps_marker(self):
+        with Sandbox():
+            db.init_db()
+            db.add_ledger("2026-01-01", 1.0, "expense", "餐饮", note="live")
+            marker = backup_service.marker_path(db.DB_PATH)
+            with open(marker, "w", encoding="utf-8") as f:
+                json.dump({
+                    "marker_version": 2, "run_id": "r2", "phase": "switching",
+                    "db_renamed": True, "att_renamed": False,
+                    "db_bak": db.DB_PATH + ".bak.r2",
+                    "attachments_bak": db.ATTACHMENTS_DIR + ".bak.r2",
+                }, f)
+
+            db.init_db()                          # 主库在：warning，不清 marker
+
+            self.assertEqual(len(db.list_ledger()), 1)
+            self.assertTrue(os.path.exists(marker))
+
+    def test_missing_attachments_and_unique_backup_raises(self):
+        with Sandbox():
+            db.init_db()
+            marker = backup_service.marker_path(db.DB_PATH)
+            with open(marker, "w", encoding="utf-8") as f:
+                json.dump({
+                    "marker_version": 2, "run_id": "r3", "phase": "attachments",
+                    "db_renamed": False, "att_renamed": True,
+                    "db_bak": db.DB_PATH + ".bak.r3",
+                    "attachments_bak": db.ATTACHMENTS_DIR + ".bak.r3",
+                }, f)
+            shutil.rmtree(db.ATTACHMENTS_DIR)
+
+            with self.assertRaises(backup_service.RestoreError):
+                db.init_db()
+            self.assertTrue(os.path.exists(marker))
+
+    def test_legacy_marker_rolls_back_stable_bak(self):
+        with Sandbox():
+            db.init_db()
+            db.add_ledger("2026-01-01", 1.0, "expense", "餐饮", note="旧数据")
+            os.makedirs(db.ATTACHMENTS_DIR, exist_ok=True)
+            with open(os.path.join(db.ATTACHMENTS_DIR, "old.txt"), "w", encoding="utf-8") as f:
+                f.write("old")
+
+            shutil.copyfile(db.DB_PATH, db.DB_PATH + ".bak")
+            os.remove(db.DB_PATH)
+            shutil.copytree(db.ATTACHMENTS_DIR, db.ATTACHMENTS_DIR + ".bak")
+            shutil.rmtree(db.ATTACHMENTS_DIR)
+
+            marker = backup_service.marker_path(db.DB_PATH)
+            with open(marker, "w", encoding="utf-8") as f:
+                json.dump({                       # 5ebce89 旧格式：无 run_id / flags
+                    "phase": "switching",
+                    "db_bak": db.DB_PATH + ".bak",
+                    "attachments_bak": db.ATTACHMENTS_DIR + ".bak",
+                }, f)
+
+            db.init_db()
+
+            self.assertEqual(len(db.list_ledger()), 1)
+            self.assertTrue(os.path.exists(os.path.join(db.ATTACHMENTS_DIR, "old.txt")))
+            self.assertFalse(os.path.exists(marker))
+
+    def test_legacy_marker_missing_backup_and_db_raises(self):
+        with Sandbox():
+            db.init_db()
+            marker = backup_service.marker_path(db.DB_PATH)
+            with open(marker, "w", encoding="utf-8") as f:
+                json.dump({
+                    "phase": "switching",
+                    "db_bak": db.DB_PATH + ".bak",
+                    "attachments_bak": db.ATTACHMENTS_DIR + ".bak",
+                }, f)
+            os.remove(db.DB_PATH)
+
+            with self.assertRaises(backup_service.RestoreError):
+                db.init_db()
+            self.assertFalse(os.path.exists(db.DB_PATH), "不得新建空库")
+            self.assertTrue(os.path.exists(marker))
+
     def test_default_backup_name(self):
         with Sandbox():
             db.init_db()
