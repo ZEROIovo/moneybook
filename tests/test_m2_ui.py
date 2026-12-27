@@ -14,6 +14,7 @@ tests/test_m2_ui.py — M2 UI / 交互层验收用例（stdlib unittest，无需
 
 import os
 import json
+import math
 import shutil
 import sys
 import tempfile
@@ -423,6 +424,95 @@ class ChartLabelLayoutTests(unittest.TestCase):
         self.assertEqual([l["index"] for l in layout["labels"]], list(range(7)))
         for label in layout["labels"]:
             self.assertEqual(label["row"]["color"], self.skin.chart[label["index"]])
+
+
+class ChartInteractionTests(unittest.TestCase):
+    """环形图悬停/按下交互：命中、颜色、缓动与图例联动状态。"""
+
+    def setUp(self):
+        self.skin = skin_mod.SKINS["cutout"]
+        self.rows = charts.prepare_rows([
+            {"category": "A", "amount": 25, "count": 1},
+            {"category": "B", "amount": 25, "count": 1},
+            {"category": "C", "amount": 25, "count": 1},
+            {"category": "D", "amount": 25, "count": 1},
+        ], self.skin)
+
+    def _point(self, angle, ratio=0.8):
+        layout = charts.layout_pie_labels(self.rows, 440)
+        cx, cy = layout["center"]
+        radius = layout["radius"]
+        ring = layout["ring"]
+        distance = radius - ring * (1.0 - ratio)
+        return (cx + math.cos(math.radians(angle)) * distance,
+                cy + math.sin(math.radians(angle)) * distance)
+
+    def test_interaction_parameters_match_spec(self):
+        self.assertTrue(6 <= charts.HOVER_GROW <= 8)
+        self.assertTrue(0.06 <= charts.HOVER_LIGHTEN <= 0.08)
+        self.assertAlmostEqual(charts.HOVER_OTHER_ALPHA, 0.70)
+        self.assertTrue(3 <= charts.PRESS_SHRINK <= 4)
+        self.assertAlmostEqual(charts.PRESS_DARKEN, 0.08)
+        self.assertTrue(160 <= charts.HOVER_MS <= 200)
+        self.assertEqual(charts.RELEASE_MS, 280)
+
+    def test_section_at_point_maps_quadrants(self):
+        for index, angle in ((0, -45), (1, 45), (2, 135), (3, 225)):
+            x, y = self._point(angle)
+            with self.subTest(index=index):
+                self.assertEqual(
+                    charts.section_at_point(self.rows, x, y, 440), index)
+
+    def test_section_at_point_ignores_center_and_outside(self):
+        layout = charts.layout_pie_labels(self.rows, 440)
+        cx, cy = layout["center"]
+        radius = layout["radius"]
+        self.assertIsNone(charts.section_at_point(self.rows, cx, cy, 440))
+        self.assertIsNone(
+            charts.section_at_point(self.rows, cx + radius + 30, cy, 440))
+
+    def test_color_adjust_and_opacity(self):
+        self.assertEqual(charts.lighten("#000000", 0.5), "#808080")
+        self.assertEqual(charts.darken("#FFFFFF", 0.5), "#808080")
+        self.assertEqual(charts.with_opacity("#112233", 0.7), "#B3112233")
+        self.assertEqual(charts.with_opacity("#FF112233", 1.0), "#FF112233")
+
+    def test_easing_curves(self):
+        self.assertAlmostEqual(charts.ease_out_cubic(0), 0)
+        self.assertAlmostEqual(charts.ease_out_cubic(0.5), 0.875)
+        self.assertAlmostEqual(charts.ease_out_cubic(1), 1)
+        self.assertAlmostEqual(charts.ease_out_back(0), 0)
+        self.assertAlmostEqual(charts.ease_out_back(1), 1)
+        self.assertGreater(charts.ease_out_back(0.8), 1)   # 回弹
+
+    def test_row_hover_links_chart_sector(self):
+        chart = charts.DonutChart(
+            self.rows, sum(r["amount"] for r in self.rows), self.skin, 440)
+        chart.set_row_hover(1, True)
+        self.assertEqual(chart.hover_index, 1)
+        self.assertEqual(chart._hover_weights, [0, 1, 0, 0])
+        # 图表侧清除不会误清图例来源的悬停
+        chart._clear_hover("chart")
+        self.assertEqual(chart.hover_index, 1)
+        chart.set_row_hover(1, False)
+        self.assertIsNone(chart.hover_index)
+        self.assertEqual(chart._hover_weights, [0, 0, 0, 0])
+
+    def test_press_down_and_release(self):
+        chart = charts.DonutChart(
+            self.rows, sum(r["amount"] for r in self.rows), self.skin, 440)
+        x, y = self._point(-45)
+
+        class Event:
+            local_x = x
+            local_y = y
+
+        chart._on_tap_down(Event())
+        self.assertEqual(chart._press_index, 0)
+        self.assertEqual(chart._press_weights, [1, 0, 0, 0])
+        chart._on_tap_up(Event())
+        self.assertIsNone(chart._press_index)
+        self.assertEqual(chart._press_weights, [0, 0, 0, 0])
 
 
 class ChartPaletteSettingsTests(unittest.TestCase):

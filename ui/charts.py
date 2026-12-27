@@ -16,7 +16,9 @@ ui/charts.py — 分类占比：环形图 / 横向条形（P-07 / P-16）
 
 from __future__ import annotations
 
+import asyncio
 import math
+import time
 
 import flet as ft
 import flet.canvas as cv
@@ -33,6 +35,16 @@ CHART_HEIGHT = 250
 MAX_CHART_WIDTH = 440
 MIN_CHART_WIDTH = 200
 LINE_ALPHA = "77"
+
+# 悬停 / 按下视觉参数（2026-12-27 交互补充）
+HOVER_GROW = 7.0            # 悬停扇区外半径 +7px
+HOVER_LIGHTEN = 0.07        # 悬停颜色提亮 7%
+HOVER_OTHER_ALPHA = 0.70    # 其他扇区 alpha
+PRESS_SHRINK = 4.0          # 按下外半径 -4px
+PRESS_DARKEN = 0.08         # 按下颜色压暗 8%
+HOVER_MS = 180              # 悬停过渡 180ms EASE_OUT_CUBIC
+PRESS_DOWN_MS = 90
+RELEASE_MS = 280            # 松手 280ms EASE_OUT_BACK
 
 
 # ---------------------------------------------------------------
@@ -152,6 +164,57 @@ def with_alpha(color: str, alpha: str = LINE_ALPHA) -> str:
     return color
 
 
+def with_opacity(color, opacity: float) -> str:
+    """把颜色转成带 0–1 透明度的 #AARRGGBB。"""
+    rgb = _hex_rgb(color)
+    if rgb is None:
+        return color
+    alpha = int(max(0.0, min(1.0, float(opacity))) * 255 + 0.5)
+    return "#%02X%02X%02X%02X" % (alpha, rgb[0], rgb[1], rgb[2])
+
+
+def _hex_rgb(color):
+    text = str(color or "").lstrip("#")
+    if len(text) == 8:
+        text = text[2:]
+    if len(text) == 3:
+        text = "".join(ch * 2 for ch in text)
+    if len(text) != 6:
+        return None
+    try:
+        return tuple(int(text[i:i + 2], 16) for i in (0, 2, 4))
+    except ValueError:
+        return None
+
+
+def _mix(color, other, ratio: float) -> str:
+    """把 color 向 other 混合 ratio（0–1）。"""
+    first, second = _hex_rgb(color), _hex_rgb(other)
+    if first is None or second is None:
+        return color
+    ratio = max(0.0, min(1.0, float(ratio)))
+    return "#%02X%02X%02X" % tuple(
+        int(round(a + (b - a) * ratio)) for a, b in zip(first, second))
+
+
+def lighten(color, ratio: float = HOVER_LIGHTEN) -> str:
+    return _mix(color, "#FFFFFF", ratio)
+
+
+def darken(color, ratio: float = PRESS_DARKEN) -> str:
+    return _mix(color, "#000000", ratio)
+
+
+def ease_out_cubic(t: float) -> float:
+    return 1.0 - (1.0 - t) ** 3
+
+
+def ease_out_back(t: float) -> float:
+    c1 = 1.70158
+    c3 = c1 + 1.0
+    return 1.0 + c3 * (t - 1.0) ** 3 + c1 * (t - 1.0) ** 2
+
+
 def _spread(values, gap: float, low: float, high: float) -> list[float]:
     """把一列标签纵向挤开：保持顺序、间距 ≥ gap，并全部落在 [low, high]。"""
     count = len(values)
@@ -251,6 +314,30 @@ def layout_pie_labels(rows, width, height: int = CHART_HEIGHT,
     }
 
 
+def section_at_point(rows, x, y, width, height: int = CHART_HEIGHT,
+                     max_width: int = MAX_CHART_WIDTH):
+    """命中测试：本地坐标落在哪个扇区；圆环外/中心孔返回 None。"""
+    if not rows:
+        return None
+    layout = layout_pie_labels(rows, width, height, max_width=max_width)
+    cx, cy = layout["center"]
+    radius, ring = layout["radius"], layout["ring"]
+    inner = max(0.0, radius - ring)
+    distance = math.hypot(float(x) - cx, float(y) - cy)
+    if distance < inner - 4.0 or distance > radius + HOVER_GROW + 4.0:
+        return None
+    angle = (math.degrees(math.atan2(float(y) - cy, float(x) - cx))
+             - PIE_START) % 360.0
+    cursor = 0.0
+    last = None
+    for slice_ in pie_slices(rows):
+        last = slice_["index"]
+        cursor += max(0.0, slice_["sweep"])
+        if angle < cursor:
+            return slice_["index"]
+    return last
+
+
 # ---------------------------------------------------------------
 # 图表切换控件（自绘，不用 SegmentedButton —— D20）
 # ---------------------------------------------------------------
@@ -313,12 +400,7 @@ def _text_shape(x, y, text, size, color, width, align,
     )
 
 
-def _sector_path(cx, cy, outer, inner, start, sweep, color):
-    """用折线近似环形扇区。
-
-    Flet 0.24.1 的 canvas.Arc 在同一 Canvas 叠加多个扇区时会串色，
-    因此这里用 Path 多边形逐点绘制，颜色与角度都稳定可控。
-    """
+def _sector_elements(cx, cy, outer, inner, start, sweep):
     steps = max(2, min(120, int(abs(sweep) / 2.0) + 1))
     points = []
     for i in range(steps + 1):
@@ -332,23 +414,63 @@ def _sector_path(cx, cy, outer, inner, start, sweep, color):
     elements = [cv.Path.MoveTo(*points[0])]
     elements.extend(cv.Path.LineTo(*point) for point in points[1:])
     elements.append(cv.Path.Close())
-    return cv.Path(elements=elements,
+    return elements
+
+
+def _sector_path(cx, cy, outer, inner, start, sweep, color):
+    """用折线近似环形扇区。
+
+    Flet 0.24.1 的 canvas.Arc 在同一 Canvas 叠加多个扇区时会串色，
+    因此这里用 Path 多边形逐点绘制，颜色与角度都稳定可控。
+    """
+    return cv.Path(elements=_sector_elements(cx, cy, outer, inner, start, sweep),
                    paint=ft.Paint(color=color, style=ft.PaintingStyle.FILL,
                                   anti_alias=True))
 
 
-def _donut_shapes(rows, total, skin, width) -> list:
+def _sector_outline(cx, cy, outer, inner, start, sweep, color):
+    return cv.Path(elements=_sector_elements(cx, cy, outer, inner, start, sweep),
+                   paint=ft.Paint(color=color, stroke_width=1,
+                                  style=ft.PaintingStyle.STROKE,
+                                  anti_alias=True))
+
+
+def _donut_shapes(rows, total, skin, width, hover_weights=None,
+                  press_weights=None, hover_index=None) -> list:
     layout = layout_pie_labels(rows, width)
     cx, cy = layout["center"]
     radius, ring = layout["radius"], layout["ring"]
     inner = radius - ring
-    shapes = []
+    count = len(rows)
+    hover_weights = list(hover_weights or [0.0] * count)
+    press_weights = list(press_weights or [0.0] * count)
+    hover_weights += [0.0] * (count - len(hover_weights))
+    press_weights += [0.0] * (count - len(press_weights))
+    focus = max(hover_weights) if hover_weights else 0.0
 
-    for slice_ in pie_slices(rows):
+    slices = pie_slices(rows)
+    order = sorted(range(len(slices)),
+                   key=lambda idx: hover_weights[idx] if idx < len(hover_weights) else 0.0)
+    shapes, outlines = [], []
+    for idx in order:
+        slice_ = slices[idx]
+        weight = hover_weights[idx] if idx < len(hover_weights) else 0.0
+        pressed = press_weights[idx] if idx < len(press_weights) else 0.0
+        outer = radius + HOVER_GROW * weight - PRESS_SHRINK * pressed
+        outer = max(inner + 2.0, outer)
+        color = lighten(slice_["row"]["color"], HOVER_LIGHTEN * weight)
+        color = darken(color, PRESS_DARKEN * pressed)
+        opacity = 1.0 - (1.0 - HOVER_OTHER_ALPHA) * focus * (
+            1.0 - min(1.0, max(0.0, weight)))
         shapes.append(_sector_path(
-            cx, cy, radius, inner, slice_["start"], slice_["sweep"],
-            slice_["row"]["color"]))
+            cx, cy, outer, inner, slice_["start"], slice_["sweep"],
+            with_opacity(color, opacity)))
+        if weight > 0.02:
+            outlines.append(_sector_outline(
+                cx, cy, outer, inner, slice_["start"], slice_["sweep"],
+                with_opacity("#FFFFFF", 0.55 * min(1.0, weight))))
 
+    shapes.extend(outlines)
     for label in layout["labels"]:
         shapes.append(cv.Path(
             elements=[
@@ -366,32 +488,192 @@ def _donut_shapes(rows, total, skin, width) -> list:
             label["text_width"], label["text_align"]))
 
     center_width = inner * 1.7
-    shapes.append(_text_shape(
-        cx - center_width / 2, cy - 22,
-        i18n.t("chart.month_expense", "本月支出"), 10, skin.text2,
-        center_width, ft.TextAlign.CENTER, ellipsis=False))
-    shapes.append(_text_shape(
-        cx - center_width / 2, cy - 4,
-        format_money(total), 16, skin.text, center_width,
-        ft.TextAlign.CENTER, weight=ft.FontWeight.W_600))
+    hover_row = None
+    if hover_index is not None and 0 <= hover_index < count:
+        hover_row = rows[hover_index]
+    if hover_row is None:
+        shapes.append(_text_shape(
+            cx - center_width / 2, cy - 22,
+            i18n.t("chart.month_expense", "本月支出"), 10, skin.text2,
+            center_width, ft.TextAlign.CENTER, ellipsis=False))
+        shapes.append(_text_shape(
+            cx - center_width / 2, cy - 4,
+            format_money(total), 16, skin.text, center_width,
+            ft.TextAlign.CENTER, weight=ft.FontWeight.W_600))
+    else:
+        shapes.append(_text_shape(
+            cx - center_width / 2, cy - 36,
+            hover_row["category"], 10, skin.text2,
+            center_width, ft.TextAlign.CENTER))
+        shapes.append(_text_shape(
+            cx - center_width / 2, cy - 16,
+            format_money(hover_row["amount"]), 15, skin.text, center_width,
+            ft.TextAlign.CENTER, weight=ft.FontWeight.W_600))
+        shapes.append(_text_shape(
+            cx - center_width / 2, cy + 10,
+            i18n.t("chart.center.pct", "占比 {pct}").format(
+                pct=hover_row["pct_text"]), 10, skin.text2,
+            center_width, ft.TextAlign.CENTER, ellipsis=False))
     return shapes
 
 
 class DonutChart:
-    """固定宽度的环形图；外层 Row 用可伸缩占位把图居中。"""
+    """固定宽度的环形图；支持扇区悬停/按下与图例行联动高亮。"""
 
-    def __init__(self, rows, total, skin, width: int = MAX_CHART_WIDTH):
+    def __init__(self, rows, total, skin, width: int = MAX_CHART_WIDTH,
+                 page=None):
         self.rows = rows
         self.total = total
         self.skin = skin
+        self.page = page
         self.width = float(width or MAX_CHART_WIDTH)
+        self._hover_index = None
+        self._hover_source = None
+        self._press_index = None
+        self._hover_weights = [0.0 for _ in rows]
+        self._press_weights = [0.0 for _ in rows]
+        self._hover_gen = 0
+        self._press_gen = 0
+
         self.canvas = cv.Canvas(
             shapes=_donut_shapes(rows, total, skin, self.width),
             width=self.width, height=CHART_HEIGHT,
         )
+        self.gesture = ft.GestureDetector(
+            content=self.canvas, mouse_cursor=ft.MouseCursor.BASIC,
+            hover_interval=80,
+            on_enter=self._on_enter, on_exit=self._on_exit,
+            on_hover=self._on_hover,
+            on_tap_down=self._on_tap_down, on_tap_up=self._on_tap_up,
+        )
         self.control = ft.Row(
-            [ft.Container(expand=True), self.canvas, ft.Container(expand=True)],
+            [ft.Container(expand=True), self.gesture, ft.Container(expand=True)],
             spacing=0, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+
+    @property
+    def hover_index(self):
+        return self._hover_index
+
+    def _redraw(self):
+        self.canvas.shapes = _donut_shapes(
+            self.rows, self.total, self.skin, self.width,
+            self._hover_weights, self._press_weights, self._hover_index)
+        try:
+            self.canvas.update()
+        except Exception:                        # 未挂载/页面已关闭
+            pass
+
+    def _hit(self, e):
+        x = getattr(e, "local_x", None)
+        y = getattr(e, "local_y", None)
+        if x is None or y is None:
+            return None
+        return section_at_point(self.rows, x, y, self.width)
+
+    def _on_enter(self, e):
+        # 进入图表区域后由第一帧 hover 决定扇区，避免无坐标时误判
+        pass
+
+    def _on_exit(self, e):
+        self._clear_hover("chart")
+        self._release_press()
+
+    def _on_hover(self, e):
+        # Flet 只有 hover 事件带本地坐标；这里仍按 section_index 变化才重绘，
+        # 同一扇区内的高频 hover 直接返回。
+        self._set_hover(self._hit(e), "chart")
+
+    def _on_tap_down(self, e):
+        index = self._hit(e)
+        if index is None:
+            return
+        if index != self._hover_index:
+            self._set_hover(index, "chart")
+        if index == self._press_index:
+            return
+        self._press_index = index
+        self._start_anim(
+            "press", [1.0 if i == index else 0.0 for i in range(len(self.rows))],
+            PRESS_DOWN_MS, ease_out_cubic)
+
+    def _on_tap_up(self, e):
+        self._release_press()
+
+    def _release_press(self):
+        if self._press_index is None:
+            return
+        self._press_index = None
+        self._start_anim(
+            "press", [0.0 for _ in self.rows], RELEASE_MS, ease_out_back)
+
+    def _set_hover(self, index, source):
+        if index is not None and not (0 <= index < len(self.rows)):
+            index = None
+        if index == self._hover_index and source == self._hover_source:
+            return
+        self._hover_index = index
+        self._hover_source = source if index is not None else None
+        targets = [1.0 if i == index else 0.0 for i in range(len(self.rows))]
+        self._redraw()                            # 中心标签立即联动
+        self._start_anim("hover", targets, HOVER_MS, ease_out_cubic)
+
+    def _clear_hover(self, source):
+        if source is not None and self._hover_source != source:
+            return
+        if self._hover_index is None:
+            return
+        self._set_hover(None, None)
+
+    def set_row_hover(self, index, entered: bool = True):
+        """图例行悬停联动；entered=False 时只清除来自图例的悬停。"""
+        if entered:
+            self._set_hover(index, "row")
+        else:
+            self._clear_hover("row")
+
+    def _start_anim(self, kind, targets, duration, easing):
+        if kind == "hover":
+            self._hover_gen += 1
+            generation = self._hover_gen
+            start = list(self._hover_weights)
+        else:
+            self._press_gen += 1
+            generation = self._press_gen
+            start = list(self._press_weights)
+
+        if not self.page or not hasattr(self.page, "run_task"):
+            self._set_weights(kind, targets)
+            self._redraw()
+            return
+        try:
+            self.page.run_task(
+                self._anim_loop, kind, generation, start, targets,
+                max(1, duration), easing)
+        except Exception:                        # 页面关闭或任务不可用
+            self._set_weights(kind, targets)
+            self._redraw()
+
+    def _set_weights(self, kind, values):
+        if kind == "hover":
+            self._hover_weights = list(values)
+        else:
+            self._press_weights = list(values)
+
+    async def _anim_loop(self, kind, generation, start, targets, duration, easing):
+        begin = time.perf_counter()
+        while True:
+            if kind == "hover" and generation != self._hover_gen:
+                return
+            if kind == "press" and generation != self._press_gen:
+                return
+            progress = min(1.0, (time.perf_counter() - begin) * 1000.0 / duration)
+            eased = easing(progress)
+            values = [a + (b - a) * eased for a, b in zip(start, targets)]
+            self._set_weights(kind, values)
+            self._redraw()
+            if progress >= 1.0:
+                return
+            await asyncio.sleep(0.016)
 
 
 # ---------------------------------------------------------------
@@ -407,14 +689,18 @@ def _row_metrics(width: float) -> dict:
 
 
 def _breakdown_row(row, skin, max_amount, clickable, on_pick, metrics,
-                   show_pct: bool):
+                   show_pct: bool, row_index=None, on_row_hover=None):
     def on_click(e):
         if clickable and on_pick:
             on_pick(row["category"])
 
     def on_hover(e):
-        box.bgcolor = skin.panel_hover if (e.data == "true" and clickable) else None
-        box.update()
+        entered = e.data == "true"
+        if clickable:
+            box.bgcolor = skin.panel_hover if entered else None
+            box.update()
+        if on_row_hover is not None and row_index is not None:
+            on_row_hover(row_index, entered)
 
     bar_value = max(row["amount"] / max_amount, 0.02) if max_amount else 0.0
     cells = [
@@ -452,7 +738,8 @@ def _breakdown_row(row, skin, max_amount, clickable, on_pick, metrics,
         height=44, border_radius=ft.border_radius.all(skin.radius_row),
         padding=ft.padding.symmetric(horizontal=8), tooltip=row["tooltip"],
         on_click=on_click if clickable else None,
-        on_hover=on_hover if clickable else None, ink=clickable,
+        on_hover=on_hover if (clickable or on_row_hover) else None,
+        ink=clickable,
         content=ft.Row(cells, spacing=metrics["gap"],
                        vertical_alignment=ft.CrossAxisAlignment.CENTER),
     )
@@ -460,14 +747,15 @@ def _breakdown_row(row, skin, max_amount, clickable, on_pick, metrics,
 
 
 def breakdown_list(rows, skin, readonly: bool, on_pick, width: float = 440,
-                   show_pct: bool = False):
+                   show_pct: bool = False, on_row_hover=None):
     metrics = _row_metrics(width)
     max_amount = max((r["amount"] for r in rows), default=0.0)
     controls = []
-    for row in rows:
+    for index, row in enumerate(rows):
         clickable = bool(not readonly and on_pick and not row["is_other"])
         controls.append(_breakdown_row(
-            row, skin, max_amount, clickable, on_pick, metrics, show_pct))
+            row, skin, max_amount, clickable, on_pick, metrics, show_pct,
+            row_index=index, on_row_hover=on_row_hover))
     return ft.Column(controls, spacing=2)
 
 
@@ -485,13 +773,18 @@ def _centered(control, width):
 
 
 def pie_breakdown(rows, total, skin, readonly: bool, on_pick,
-                  width: int = MAX_CHART_WIDTH):
-    """环形图 + 图外标签 + 下方分类列表。"""
-    chart = DonutChart(rows, total, skin, width)
+                  width: int = MAX_CHART_WIDTH, page=None):
+    """环形图 + 图外标签 + 下方分类列表；列表悬停联动扇区。"""
+    chart = DonutChart(rows, total, skin, width, page=page)
+
+    def on_row_hover(index, entered):
+        chart.set_row_hover(index, entered)
+
     return ft.Column([
         chart.control,
-        _centered(breakdown_list(rows, skin, readonly, on_pick, width=width),
-                  width),
+        _centered(breakdown_list(
+            rows, skin, readonly, on_pick, width=width,
+            on_row_hover=on_row_hover), width),
     ], spacing=4)
 
 
@@ -718,7 +1011,7 @@ class CategoryBreakdown:
         else:
             self._body.content = pie_breakdown(
                 self.rows, self.total, self.skin, self.readonly, self.on_pick,
-                width=self.width)
+                width=self.width, page=self.page)
 
     def _switch(self, mode):
         self.mode = mode
