@@ -33,17 +33,16 @@ FILL = (255, 255, 255, 209)
 
 def _load_qt():
     """延迟导入，便于在缺依赖时给出可读提示。"""
-    from PySide6.QtCore import QPoint, QPointF, QRect, Qt  # noqa: F401
+    # QMimeData / QUrl 属于 QtCore（不是 QtGui）；QDrag*、QDropEvent、QColor、QPainter 属 QtGui
+    from PySide6.QtCore import QMimeData, QPoint, QPointF, QRect, QUrl, Qt  # noqa: F401
     from PySide6.QtGui import (  # noqa: F401
         QColor,
         QDragEnterEvent,
         QDropEvent,
-        QMimeData,
+        QImage,
         QPainter,
         QPainterPath,
         QPen,
-        QUrl,
-        QImage,
     )
     from PySide6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget  # noqa: F401
 
