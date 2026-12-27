@@ -626,13 +626,8 @@ def get_ledger(id_):
     return dict(row) if row else None
 
 
-def list_ledger(month=None, keyword=None, type_=None, category=None,
-                tag=None, limit=None):
-    """记录列表。
-
-    month: 'YYYY-MM' 只取该月（走 date 范围查询，2000 条量级切换月份 < 300 ms）；
-    keyword: 模糊匹配分类/备注/标签/账户；tag: 精确命中某个标签。
-    """
+def _ledger_where(month=None, keyword=None, type_=None, category=None, tag=None):
+    """记账列表/统计共用的筛选条件（月份走 date 范围，命中 idx_ledger_date）。"""
     where, args = [], []
     if month:
         start, end = _month_bounds(month)
@@ -654,17 +649,72 @@ def list_ledger(month=None, keyword=None, type_=None, category=None,
             # 标签以逗号分隔存储；去掉历史数据里可能存在的空格后再精确匹配
             where.append("(',' || REPLACE(tags, ' ', '') || ',') LIKE ?")
             args.append("%," + tag_text + ",%")
+    return where, args
+
+
+def list_ledger(month=None, keyword=None, type_=None, category=None,
+                tag=None, limit=None, offset=0):
+    """记录列表。
+
+    month: 'YYYY-MM' 只取该月（走 date 范围查询，2000 条量级切换月份 < 300 ms）；
+    keyword: 模糊匹配分类/备注/标签/账户；tag: 精确命中某个标签。
+    limit/offset: UI 首屏 100 条 +「加载更多」分页。
+    """
+    where, args = _ledger_where(month, keyword, type_, category, tag)
 
     sql = "SELECT * FROM ledger"
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY date DESC, id DESC"
     if limit:
-        sql += " LIMIT ?"
-        args.append(int(limit))
+        sql += " LIMIT ? OFFSET ?"
+        args += [int(limit), max(0, int(offset or 0))]
     with conn() as c:
         rows = c.execute(sql, args).fetchall()
     return [dict(r) for r in rows]
+
+
+def ledger_stats(month=None, keyword=None, category=None):
+    """当前筛选下的统计：{count, income, expense}（一条 SQL，避免列表二次遍历）。"""
+    where, args = _ledger_where(month, keyword, None, category, None)
+    sql = (
+        "SELECT COUNT(*) AS n, "
+        "COALESCE(SUM(CASE WHEN type='income' THEN amount ELSE 0 END), 0) AS income, "
+        "COALESCE(SUM(CASE WHEN type='expense' THEN amount ELSE 0 END), 0) AS expense "
+        "FROM ledger"
+    )
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    with conn() as c:
+        row = c.execute(sql, args).fetchone()
+    return {"count": row["n"], "income": row["income"], "expense": row["expense"]}
+
+
+def list_used_categories(month):
+    """该月出现过的分类名（含已删除分类），按金额降序；供筛选下拉使用。"""
+    start, end = _month_bounds(month)
+    with conn() as c:
+        rows = c.execute(
+            "SELECT category, SUM(amount) AS s FROM ledger "
+            "WHERE date >= ? AND date < ? AND category IS NOT NULL AND TRIM(category) <> '' "
+            "GROUP BY category ORDER BY s DESC, category",
+            (start, end)
+        ).fetchall()
+    return [r["category"] for r in rows]
+
+
+def count_ledger_by_category(name, type_=None):
+    """某分类名下的历史记录数（改名提示用；按 ledger.category 文本统计）。"""
+    name = _normalize_category(name)
+    if not name:
+        return 0
+    sql = "SELECT COUNT(*) AS n FROM ledger WHERE category=?"
+    args = [name]
+    if type_:
+        sql += " AND type=?"
+        args.append(_parse_type(type_))
+    with conn() as c:
+        return c.execute(sql, args).fetchone()["n"]
 
 
 def delete_ledger(id_, delete_file=False):
@@ -704,17 +754,29 @@ def month_summary(month):
     return {"income": income, "expense": expense, "balance": income - expense}
 
 
-def category_breakdown(month, type_="expense"):
-    """该月按分类汇总（默认支出）。返回 [(category, sum), ...]，金额降序。"""
+def category_breakdown_with_counts(month, type_="expense"):
+    """该月按分类汇总（默认支出）：[{category, amount, count}]，金额降序。
+
+    比 category_breakdown() 多返回笔数，供 M2 占比图的 tooltip 使用；
+    保留旧函数返回 [(category, sum)] 的契约，避免破坏既有调用方。
+    """
     start, end = _month_bounds(month)
     with conn() as c:
         rows = c.execute(
-            "SELECT category, SUM(amount) AS s FROM ledger "
+            "SELECT category, SUM(amount) AS s, COUNT(*) AS n FROM ledger "
             "WHERE date >= ? AND date < ? AND type=? "
-            "GROUP BY category ORDER BY s DESC",
+            "GROUP BY category ORDER BY s DESC, category",
             (start, end, _parse_type(type_))
         ).fetchall()
-    return [(r["category"] or "未分类", r["s"]) for r in rows]
+    return [{"category": r["category"] or "未分类",
+             "amount": r["s"] or 0.0,
+             "count": r["n"]} for r in rows]
+
+
+def category_breakdown(month, type_="expense"):
+    """该月按分类汇总（默认支出）。返回 [(category, sum), ...]，金额降序。"""
+    return [(r["category"], r["amount"])
+            for r in category_breakdown_with_counts(month, type_)]
 
 
 def category_share(month, type_="expense"):

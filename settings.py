@@ -12,6 +12,8 @@ settings.py — MoneyBook 设置管理
   autostart        开机自启：0 / 1
   totp_enabled     密码本 TOTP 开关（预留）
   last_unlock      上次解锁时间戳
+  ui_skin          M2 皮肤：cutout / solid / paper（默认 cutout）
+  ui_breakdown_chart  分类占比图：pie / bar（默认 pie，两页共用）
 """
 
 from db import get_setting, set_setting
@@ -25,6 +27,8 @@ DEFAULTS = {
     "panel_y": "-1",
     "autostart": "0",
     "pin_window": "1",
+    "ui_skin": "cutout",
+    "ui_breakdown_chart": "pie",
 }
 
 
@@ -119,3 +123,30 @@ def panel_pos():
 def set_panel_pos(x, y):
     set_int("panel_x", x)
     set_int("panel_y", y)
+
+
+# ---------------------------------------------------------------
+# M2 UI：皮肤与图表偏好（不建表，沿用 setting KV）
+# ---------------------------------------------------------------
+
+SKINS = ("cutout", "solid", "paper")
+CHART_MODES = ("pie", "bar")
+
+
+def ui_skin():
+    """当前皮肤名；未知值由 ui.skin.current() 回退，这里只读原始值。"""
+    return get("ui_skin", "cutout")
+
+
+def set_ui_skin(key):
+    set_("ui_skin", key)
+
+
+def breakdown_chart():
+    """分类占比图偏好：pie / bar；非法值回退 pie。"""
+    value = get("ui_breakdown_chart", "pie")
+    return value if value in CHART_MODES else "pie"
+
+
+def set_breakdown_chart(mode):
+    set_("ui_breakdown_chart", "pie" if mode not in CHART_MODES else mode)
