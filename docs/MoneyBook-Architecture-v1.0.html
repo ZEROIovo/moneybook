@@ -1,0 +1,1733 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MoneyBook 架构方案 v1.0</title>
+<style>
+:root{
+  --bg:#ffffff; --fg:#1c2128; --muted:#5b6673; --line:#d8dee6; --soft:#f6f8fa;
+  --accent:#2f6feb; --accent-soft:#eaf1ff; --danger:#c8341a; --danger-soft:#fdeeeb;
+  --warn:#9a6700; --warn-soft:#fff8e1; --ok:#1a7f37; --ok-soft:#e9f7ee;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono","Courier New",monospace;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--fg);
+  font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  -webkit-font-smoothing:antialiased;}
+.wrap{display:flex;max-width:1280px;margin:0 auto;padding:0 28px;}
+nav.toc{position:sticky;top:0;align-self:flex-start;width:250px;flex:0 0 250px;
+  max-height:100vh;overflow-y:auto;padding:28px 18px 40px 0;font-size:13.5px;border-right:1px solid var(--line);}
+nav.toc h2{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:0 0 12px;font-weight:600;}
+nav.toc a{display:block;color:var(--muted);text-decoration:none;padding:3.5px 0 3.5px 10px;border-left:2px solid transparent;}
+nav.toc a:hover{color:var(--accent);border-left-color:var(--accent);background:var(--accent-soft);}
+nav.toc a.sub{padding-left:24px;font-size:12.5px;}
+main{flex:1 1 auto;min-width:0;padding:34px 0 90px 34px;}
+header.doc{border-bottom:2px solid var(--fg);padding-bottom:18px;margin-bottom:8px;}
+header.doc .kicker{font-size:12.5px;letter-spacing:.16em;text-transform:uppercase;color:var(--muted);}
+header.doc h1{font-size:31px;line-height:1.3;margin:8px 0 10px;letter-spacing:-.4px;}
+header.doc .meta{font-size:13px;color:var(--muted);}
+h2{font-size:23px;margin:46px 0 14px;padding-top:10px;border-top:1px solid var(--line);letter-spacing:-.2px;}
+h2 .num{color:var(--accent);font-variant-numeric:tabular-nums;margin-right:10px;}
+h3{font-size:17.5px;margin:30px 0 10px;}
+h4{font-size:15px;margin:22px 0 8px;color:var(--muted);}
+p{margin:10px 0;}
+ul,ol{margin:10px 0;padding-left:24px;}
+li{margin:4px 0;}
+code{font-family:var(--mono);font-size:.875em;background:var(--soft);border:1px solid var(--line);
+  border-radius:4px;padding:1px 5px;white-space:nowrap;}
+pre{background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:15px 17px;overflow-x:auto;
+  font-family:var(--mono);font-size:13px;line-height:1.6;}
+pre code{background:none;border:none;padding:0;white-space:pre;font-size:13px;}
+a{color:var(--accent);text-decoration:none;border-bottom:1px solid rgba(47,111,235,.3);}
+a:hover{border-bottom-color:var(--accent);}
+table{width:100%;border-collapse:collapse;margin:14px 0;font-size:13.5px;line-height:1.6;}
+th,td{border:1px solid var(--line);padding:8px 11px;text-align:left;vertical-align:top;}
+th{background:var(--soft);font-weight:600;font-size:13px;}
+tbody tr:nth-child(even){background:#fbfcfd;}
+td code,p code,li code{white-space:nowrap;}
+.tag{display:inline-block;font-family:var(--mono);font-size:11px;font-weight:700;letter-spacing:.04em;
+  padding:1px 7px;border-radius:20px;vertical-align:1px;white-space:nowrap;}
+.p0{background:var(--danger-soft);color:var(--danger);border:1px solid #f3c8c0;}
+.p1{background:var(--warn-soft);color:var(--warn);border:1px solid #efdfa8;}
+.p2{background:var(--soft);color:var(--muted);border:1px solid var(--line);}
+.ok{background:var(--ok-soft);color:var(--ok);border:1px solid #bfe5cb;}
+.box{border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:8px;
+  padding:14px 18px;margin:18px 0;background:#fcfdff;}
+.box.dec{border-left-color:var(--ok);background:#fbfefc;}
+.box.risk{border-left-color:var(--danger);background:#fffbfa;}
+.box.warn{border-left-color:#d4a72c;background:#fffdf5;}
+.box h4{margin:0 0 6px;font-size:14px;letter-spacing:.02em;color:var(--fg);}
+.box p:last-child,.box ul:last-child{margin-bottom:0;}
+.box .lbl{font-size:11.5px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);}
+.kv{display:grid;grid-template-columns:150px 1fr;gap:2px 16px;font-size:13.5px;margin:12px 0;}
+.kv dt{color:var(--muted);}
+.kv dd{margin:0;}
+figure{margin:22px 0;padding:0;}
+figure svg{display:block;width:100%;height:auto;border:1px solid var(--line);border-radius:10px;background:#f7f9fc;}
+figcaption{font-size:12.5px;color:var(--muted);margin-top:8px;}
+.lede{font-size:15.5px;color:var(--muted);}
+hr.soft{border:none;border-top:1px dashed var(--line);margin:26px 0;}
+.tight li{margin:1px 0;}
+@media (max-width:980px){
+  nav.toc{display:none;}
+  main{padding:24px 0 60px;}
+  .kv{grid-template-columns:1fr;}
+}
+@media print{
+  nav.toc{display:none;}
+  main{padding:0;}
+  h2{page-break-after:avoid;}
+  pre,table,figure{page-break-inside:avoid;}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<nav class="toc">
+  <h2>目录</h2>
+  <a href="#s0">0 · 结论摘要</a>
+  <a href="#s1">1 · 现状基线核对</a>
+  <a class="sub" href="#s1-2">1.2 需求实现矩阵</a>
+  <a class="sub" href="#s1-3">1.3 缺陷分级</a>
+  <a href="#s2">2 · 目标架构与分层</a>
+  <a class="sub" href="#s2-3">2.3 页面注册契约</a>
+  <a class="sub" href="#s2-5">2.5 演进路径</a>
+  <a href="#s3">3 · 数据架构</a>
+  <a class="sub" href="#s3-2">3.2 表结构问题</a>
+  <a class="sub" href="#s3-3">3.3 迁移与回退</a>
+  <a class="sub" href="#s3-5">3.5 连接/事务/线程</a>
+  <a class="sub" href="#s3-6">3.6 WAL 取舍</a>
+  <a class="sub" href="#s3-7">3.7 备份与附件一致</a>
+  <a href="#s4">4 · Flet 版本兼容边界</a>
+  <a href="#s5">5 · 关键流程设计</a>
+  <a class="sub" href="#s5-1">5.1 密码本与自动锁定</a>
+  <a class="sub" href="#s5-2">5.2 悬浮小窗</a>
+  <a class="sub" href="#s5-3">5.3 凭证图片</a>
+  <a class="sub" href="#s5-4">5.4 开机自启</a>
+  <a href="#s6">6 · 打包与发布</a>
+  <a href="#s7">7 · 高风险改动与回退</a>
+  <a href="#s8">8 · 基线修正项</a>
+  <a href="#s9">9 · 分阶段落地</a>
+  <a href="#s10">10 · 验收标准</a>
+  <a href="#s11">11 · 附录</a>
+</nav>
+
+<main>
+
+<header class="doc">
+  <div class="kicker">MoneyBook · 架构方案 · 内部评审稿</div>
+  <h1>MoneyBook 架构方案 v1.0<br><span style="font-size:19px;font-weight:500;color:var(--muted)">从 2031 行骨架到 Windows 10/11 可发布版本</span></h1>
+  <div class="meta">
+    依据：仓库 <code>main</code> 分支提交 <code>720a060</code>（2031 行 Python）· 《需求文档.md》v1.1<br>
+    覆盖模块：main.py / db.py / crypto.py / settings.py / filepanel.py / trayapi.py / pages×5 / utils×2<br>
+    撰写日期：2026-12-27 · 状态：待评审 · 读者：全栈工程师、发布负责人
+  </div>
+</header>
+
+<p class="lede">本文档不是对现有代码的复述，而是对「现状事实 → 目标结构 → 迁移路径 → 可回退方案」的一次完整推演。所有结论都能在代码里找到对应位置；所有"已实测"的结论都标注了验证方式。技术评审时请优先看 <a href="#s1-3">1.3 缺陷分级</a>、<a href="#s3-3">3.3 迁移方案</a>、<a href="#s6">6 打包</a> 与 <a href="#s7">7 风险回退</a>。</p>
+
+<h2 id="s0"><span class="num">0</span>结论摘要</h2>
+
+<p>骨架的<strong>方向是对的</strong>：四模块 + 一个悬浮组件的划分、数据层与加密层的分离、页面按 <code>build(page)</code> 统一约定，都具备继续长大的结构性基础。问题不在"要重写"，而在<strong>三处结构性缺口</strong>与<strong>一批未接线的半成品</strong>：</p>
+
+<div class="box risk">
+  <div class="lbl">阻断级 · 必须先解决</div>
+  <ul class="tight">
+    <li><span class="tag p0">P0-1</span> <strong>首屏即崩</strong>。<code>db.month_summary()</code> 返回 dict（<a href="file:///workspace/moneybook-gl1qher6/db.py#L246-L260">db.py:246-260</a>），而 <a href="file:///workspace/moneybook-gl1qher6/pages/dashboard.py#L42">dashboard.py:42</a> 与 <a href="file:///workspace/moneybook-gl1qher6/pages/ledger.py#L56">ledger.py:56</a> 按元组解包。实测：<code>ValueError: too many values to unpack (expected 2)</code>。默认页就是 dashboard，因此应用<strong>当前无法启动到可用状态</strong>。</li>
+    <li><span class="tag p0">P0-2</span> <strong>数据写在程序目录</strong>。<a href="file:///workspace/moneybook-gl1qher6/db.py#L23-L25">db.py:23-25</a> 用 <code>os.path.dirname(__file__)</code> 作 DB 与附件根目录。PyInstaller onefile 下 <code>__file__</code> 指向只读的 <code>_MEIPASS</code>；onedir 装进 <code>Program Files</code> 则目录不可写。发布形态下<strong>必定无法建库/写库</strong>。</li>
+    <li><span class="tag p0">P0-3</span> <strong>依赖无上界</strong>。<code>requirements.txt</code> 只有 <code>flet&gt;=0.21.0</code> 与 <code>cryptography&gt;=42.0.0</code>，今天 <code>pip install</code> 会装到与代码不兼容的新版 Flet（0.21 之后 <code>ft.colors / ft.icons / ft.border / ft.app</code> 已陆续更名），构建不可复现。</li>
+  </ul>
+</div>
+
+<div class="box warn">
+  <div class="lbl">结构性缺口 · 决定架构上限</div>
+  <ol class="tight">
+    <li><strong>没有 schema 版本机制</strong>。建表全靠 <code>init_db()</code> 的 <code>CREATE TABLE IF NOT EXISTS</code>（<a href="file:///workspace/moneybook-gl1qher6/db.py#L40-L160">db.py:40-160</a>），对已存在的旧库不生效：新增列、改类型、加约束一律静默失败。这是"上线后第一次改表就会丢数据/崩"的根因。</li>
+    <li><strong>页面与数据层直连</strong>。<code>pages/*</code> 直接 <code>import db</code> 并自行拼装聚合逻辑，缺服务层；页面状态存在 <code>build()</code> 的闭包里（如 <a href="file:///workspace/moneybook-gl1qher6/pages/secrets.py#L24">secrets.py:24</a>），<strong>每次切页即销毁</strong>——密码本解锁态、记账筛选月份全部丢失。这是 <code>build(page)</code> 约定的隐含缺陷。</li>
+    <li><strong>悬浮小窗的形态与需求不匹配</strong>。需求要"常驻桌面 / 置顶 / 吸附屏幕边缘"，实现是主窗口内的 overlay <code>Container</code>（<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L109-L129">filepanel.py:109-129</a>）：受主窗边界裁剪、无法盖住其他程序、主窗最小化即消失，且<strong>没有任何拖放入口</strong>（<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L79-L85">filepanel.py:79-85</a> 是 <code>on_hover</code> 占位，<code>stage_files()</code> 无调用方）。</li>
+  </ol>
+</div>
+
+<p><strong>架构主张（一句话）</strong>：在保留现有目录骨架的前提下，<em>补一条纵向的"服务层 + schema 版本线"</em>，把 Flet 触点收敛到单一适配层，把平台相关能力（路径、自启、拖放、屏幕）隔离到可替换的 host 接口；然后用"每阶段都有可验证验收项"的方式推进到发布，而不是一次性重构。</p>
+
+<h3>0.1 关键决策速览</h3>
+<table>
+<thead><tr><th style="width:15%">决策点</th><th style="width:38%">选定方案</th><th style="width:47%">主要备选与被否原因</th></tr></thead>
+<tbody>
+<tr><td>分层</td><td>UI(pages) → 服务层(services) → 数据访问(data) → SQLite；加密/平台/工具作为横向能力，被上层单向调用</td><td>①保持直连 db：短期省事，但聚合逻辑会散落进 UI，无法测试；②引入 ORM（SQLAlchemy）：为 9 张表引入重依赖，打包体积与学习成本不划算</td></tr>
+<tr><td>schema 版本</td><td><code>PRAGMA user_version</code> + 线性迁移注册表 + 迁移前快照 + 事务内 DDL + 禁止自动降级</td><td>①自建 <code>schema_migrations</code> 表：多一张表且无优势；②Alembic：绑定 SQLAlchemy，过重；③不管版本（现状）：第一次改表即出事</td></tr>
+<tr><td>连接模型</td><td>每次调用新连接（现状保留）+ <code>with</code> 上下文保证 close/rollback + <code>busy_timeout</code> + 写操作串行化</td><td>①全局单连接 + 锁：事务边界易被污染；②线程本地连接池：桌面单用户用不上，反而增加线程泄漏面</td></tr>
+<tr><td>WAL</td><td>开启（本地固定盘），备份改用 SQLite 在线备份 API；检测到网络盘/同步盘则降级并提示</td><td>关闭 WAL（改 README）：读写并发差、崩溃恢复弱；保持现状但 README 照旧：文档与实现不一致，属基线缺陷</td></tr>
+<tr><td>Flet 版本</td><td>M0 精确锁定到某一 0.24.x 补丁版本 + 新建 <code>ui/kit.py</code> 收敛全部 Flet 触点；多窗口需求出现时再整体升级</td><td>①立即升最新：改名面积大（icons/colors/border/app→run），阻塞功能开发；②不锁版本：构建不可复现</td></tr>
+<tr><td>悬浮小窗</td><td><code>PanelHost</code> 接口 + 三实现（overlay / 第二 OS 窗口 / 独立进程），M3 先用窗口实现，失败可一键退回 overlay</td><td>①只做 overlay：不满足"置顶常驻"；②只做独立进程：双份内存、双任务栏图标、退出语义复杂</td></tr>
+<tr><td>文件进入小窗</td><td>主路径 = 剪贴板 <code>CF_HDROP</code> 导入 + Flet FilePicker；OS 级拖放作为增强项先做技术验证</td><td>纯 Flet 无 OS 拖放 API；pywin32 注册 <code>IDropTarget</code> 需 STA 线程与消息泵，风险高于收益</td></tr>
+<tr><td>开机自启</td><td>发布态写 <code>HKCU\...\Run</code>（零依赖、无黑框）；开发态默认禁用</td><td>①<code>.url → .bat</code>（现状）：多一层间接、exe 下路径错误、易触发 SmartScreen；②任务计划程序：过重</td></tr>
+<tr><td>金额精度</td><td>迁移为 <code>INTEGER</code> 分存储（<code>amount_cents</code>），保留一版影子列</td><td>保持 <code>REAL</code>：<code>SUM</code> 与预算比较会出现 0.1+0.2 类误差；用 <code>DECIMAL</code>：SQLite 无原生类型</td></tr>
+<tr><td>密码本密钥</td><td>解锁时派生一次，会话内持有 key；列表懒解密；密文格式加版本字节与 AAD</td><td>维持"每条密文独立 salt"：实测每次解密 35.7ms 的 PBKDF2，100 条列表刷新 ≈ 3.6s（见 5.1）</td></tr>
+</tbody>
+</table>
+<h2 id="s1"><span class="num">1</span>现状基线核对</h2>
+
+<h3 id="s1-1">1.1 代码清单与真实职责</h3>
+
+<p>先纠正两处常见误解，避免后续设计建立在错误前提上：<strong>（a）</strong> <code>utils/i18n.py</code>、<code>utils/export.py</code>、<code>trayapi.py</code> 全部是"已写好但零调用"的孤岛——<code>main.py</code> 第 14 行 <code>import trayapi</code> 之后再无引用，全仓库对 <code>i18n.t()</code> 的调用为 0；<strong>（b）</strong> <code>db.py</code> 的 30 个函数里有 10 个只有定义、没有任何调用方。所以"骨架完整"只是文件完整，链路并不闭合。</p>
+
+<table>
+<thead><tr><th style="width:15%">文件</th><th style="width:5%">行数</th><th style="width:33%">实际承担的职责</th><th style="width:22%">对外依赖</th><th style="width:25%">接线状态</th></tr></thead>
+<tbody>
+<tr><td><a href="file:///workspace/moneybook-gl1qher6/main.py">main.py</a></td><td>120</td><td>窗口参数、<code>NAV_ITEMS</code> 注册、<code>switch()</code> 路由、侧边栏、小窗开关按钮</td><td>flet、db、settings、trayapi(未用)、5 个 page、FilePanel</td><td><span class="tag ok">已接线</span></td></tr>
+<tr><td><a href="file:///workspace/moneybook-gl1qher6/db.py">db.py</a></td><td>539</td><td>9 张表 DDL、连接工厂、约 30 个 CRUD、月度聚合、备份/还原</td><td>sqlite3、shutil</td><td><span class="tag ok">已接线</span>，10 个函数无调用方</td></tr>
+<tr><td><a href="file:///workspace/moneybook-gl1qher6/crypto.py">crypto.py</a></td><td>100</td><td>PBKDF2 派生、AES-GCM 加解密、主密码 verifier</td><td>hashlib、cryptography</td><td><span class="tag ok">已接线</span>（仅 secrets 页）</td></tr>
+<tr><td><a href="file:///workspace/moneybook-gl1qher6/settings.py">settings.py</a></td><td>120</td><td>KV 默认值、类型转换、面板位置/主题/语言/自启便捷方法</td><td>db</td><td><span class="tag p2">部分</span>：theme/language/autostart 三个 setter 无 UI 入口</td></tr>
+<tr><td><a href="file:///workspace/moneybook-gl1qher6/filepanel.py">filepanel.py</a></td><td>291</td><td>overlay 容器 UI、暂存/选中、复制/移动、冲突重命名、位置换算</td><td>flet、settings、tkinter(选目录)</td><td><span class="tag p0">半成品</span>：无拖放、吸附未接线、位置未持久化</td></tr>
+<tr><td><a href="file:///workspace/moneybook-gl1qher6/trayapi.py">trayapi.py</a></td><td>114</td><td>启动文件夹写 <code>.bat</code> + <code>.url</code>、查询/删除</td><td>os、sys</td><td><span class="tag p1">未接线</span>：无任何调用点</td></tr>
+<tr><td><a href="file:///workspace/moneybook-gl1qher6/pages/dashboard.py">dashboard.py</a></td><td>94</td><td>生活费余额卡、预算进度、低库存计数</td><td>flet、db</td><td><span class="tag p0">崩溃</span>（见 P0-1）</td></tr>
+<tr><td><a href="file:///workspace/moneybook-gl1qher6/pages/ledger.py">ledger.py</a></td><td>126</td><td>新增收支、按月列表、汇总文本、分类下拉</td><td>flet、db</td><td><span class="tag p1">部分</span>：无标签/凭证/预算/分类管理/导出</td></tr>
+<tr><td><a href="file:///workspace/moneybook-gl1qher6/pages/inventory.py">inventory.py</a></td><td>95</td><td>物品增删、±1 快捷、低库存提示</td><td>flet、db</td><td><span class="tag p1">部分</span>：无借还、无流水、无搜索排序</td></tr>
+<tr><td><a href="file:///workspace/moneybook-gl1qher6/pages/bookmarks.py">bookmarks.py</a></td><td>81</td><td>收藏增删、关键字搜索、浏览器打开</td><td>flet、db、webbrowser</td><td><span class="tag p1">部分</span>：无抓标题/favicon、无编辑</td></tr>
+<tr><td><a href="file:///workspace/moneybook-gl1qher6/pages/secrets.py">secrets.py</a></td><td>182</td><td>设置/校验主密码、列表、复制、删除</td><td>flet、db、crypto</td><td><span class="tag p1">部分</span>：无 TOTP/生成器/自动锁/5s 清除/加密导出</td></tr>
+<tr><td><a href="file:///workspace/moneybook-gl1qher6/utils/export.py">export.py</a></td><td>26</td><td>记账 CSV（utf-8-sig）、整库备份转发</td><td>csv、db</td><td><span class="tag p1">孤岛</span>：零调用</td></tr>
+<tr><td><a href="file:///workspace/moneybook-gl1qher6/utils/i18n.py">i18n.py</a></td><td>141</td><td>zh/en 文案表 + <code>t()</code> 回落链</td><td>无</td><td><span class="tag p1">孤岛</span>：零调用，页面文案仍硬编码</td></tr>
+</tbody>
+</table>
+
+<p><strong>规模判断</strong>：2031 行里，真正"可用且被调到"的约 1200 行（main/db/crypto/settings/5 个 page 的骨架），孤岛与半成品约 700 行。这个比例说明<em>该做的不是重构，而是接线与补齐</em>——这一点直接影响后文的推进策略（见 <a href="#s2-5">2.5</a>）。</p>
+
+<h3 id="s1-2">1.2 需求 v1.1 实现矩阵</h3>
+
+<p>逐条对照《需求文档.md》v1.1，只标注<strong>可在代码中验证</strong>的状态。判定标准：有 UI 入口且能完成一次完整操作 = ✅；有数据层无 UI = 🟡；完全缺失 = ❌。</p>
+
+<table>
+<thead><tr><th style="width:9%">需求条目</th><th style="width:40%">要求</th><th style="width:9%">状态</th><th style="width:42%">证据 / 缺口</th></tr></thead>
+<tbody>
+<tr><td>§二.1</td><td>单程序：主窗口 + 悬浮小窗，可单独开关</td><td>🟡</td><td>有开关按钮（<a href="file:///workspace/moneybook-gl1qher6/main.py#L84-L98">main.py:84-98</a>），但小窗是页内 overlay，非独立窗口</td></tr>
+<tr><td>§二.2</td><td>小窗跟随主应用启动</td><td>✅</td><td><a href="file:///workspace/moneybook-gl1qher6/main.py#L115-L117">main.py:115-117</a> 按 <code>panel_enabled</code> 决定是否创建</td></tr>
+<tr><td>§二.5</td><td>深/浅色 + 跟随系统</td><td>❌</td><td>仅硬编码 <code>ThemeMode.SYSTEM</code>（<a href="file:///workspace/moneybook-gl1qher6/main.py#L40">main.py:40</a>），<code>settings.theme()</code> 无调用、无切换 UI</td></tr>
+<tr><td>§二.6</td><td>中/英切换</td><td>❌</td><td><code>i18n.t()</code> 零调用；页面文案硬编码中文</td></tr>
+<tr><td>§二.7</td><td>单窗口 + 左侧导航</td><td>✅</td><td>190px 侧栏 + 内容区（<a href="file:///workspace/moneybook-gl1qher6/main.py#L68-L109">main.py:68-109</a>）</td></tr>
+<tr><td>§二.8</td><td>一键导出/导入整库</td><td>🟡</td><td><code>db.backup_to/restore_from</code>（<a href="file:///workspace/moneybook-gl1qher6/db.py#L522-L539">db.py:522-539</a>）存在但无 UI；且为文件直拷，不含附件、无完整性校验</td></tr>
+<tr><td>§二.9</td><td>可选开机自启（= 拉起主应用）</td><td>❌</td><td><code>trayapi</code> 未被调用，无开关入口；exe 形态下路径逻辑错误（见 5.4）</td></tr>
+<tr><td>§三</td><td>记账：金额/类型/分类/账户/标签/备注/凭证图</td><td>🟡</td><td>表字段齐全（<a href="file:///workspace/moneybook-gl1qher6/db.py#L47-L60">db.py:47-60</a>），UI 只暴露金额/日期/类型/分类/账户/备注（<a href="file:///workspace/moneybook-gl1qher6/pages/ledger.py#L27-L37">ledger.py:27-37</a>）；<code>tags</code>/<code>attachment</code> 无输入</td></tr>
+<tr><td>§三</td><td>月度汇总 + 分类饼图</td><td>🟡</td><td><code>category_breakdown()</code>（<a href="file:///workspace/moneybook-gl1qher6/db.py#L263-L272">db.py:263-272</a>）无调用方；需求写"饼图"，Flet 无原生饼图</td></tr>
+<tr><td>§三</td><td>生活费余额卡 + 预算超支提醒</td><td>🟡</td><td>卡片已实现（<a href="file:///workspace/moneybook-gl1qher6/pages/dashboard.py#L47-L76">dashboard.py:47-76</a>）但被 P0-1 阻断；<code>set_budget()</code> 无 UI</td></tr>
+<tr><td>§三</td><td>分类可增删改</td><td>🟡</td><td><code>add_category/delete_category</code> 无调用方</td></tr>
+<tr><td>§三</td><td>凭证图片本地存储 + 缩略图 + 删除询问</td><td>❌</td><td>仅建了目录（<a href="file:///workspace/moneybook-gl1qher6/db.py#L42">db.py:42</a>）；<code>delete_ledger</code> 返回路径（<a href="file:///workspace/moneybook-gl1qher6/db.py#L237-L243">db.py:237-243</a>）但调用方丢弃（<a href="file:///workspace/moneybook-gl1qher6/pages/ledger.py#L83-L85">ledger.py:83-85</a>）</td></tr>
+<tr><td>§三/四/五</td><td>CSV 导出（记账/库存/收藏）</td><td>❌</td><td><code>export_ledger_csv</code> 零调用；且缺 <code>tags</code>/<code>attachment</code> 列（<a href="file:///workspace/moneybook-gl1qher6/utils/export.py#L17-L21">export.py:17-21</a>）</td></tr>
+<tr><td>§四</td><td>库存：囤货 / 低库存提醒</td><td>✅</td><td><a href="file:///workspace/moneybook-gl1qher6/pages/inventory.py#L27-L57">inventory.py:27-57</a>（但判定语义与数据层不一致，见 P2-6）</td></tr>
+<tr><td>§四</td><td>借还记录</td><td>🟡</td><td><code>add_loan/list_loans/mark_returned</code> 齐全（<a href="file:///workspace/moneybook-gl1qher6/db.py#L395-L430">db.py:395-430</a>），无 UI</td></tr>
+<tr><td>§四</td><td>出入库记录（时间/数量/备注）</td><td>🟡</td><td><code>inventory_log</code> 写入在 <code>change_inventory</code> 内（<a href="file:///workspace/moneybook-gl1qher6/db.py#L360-L367">db.py:360-367</a>），<code>list_inventory_log</code> 无 UI</td></tr>
+<tr><td>§四</td><td>自定义单位（最近用过做快捷项）</td><td>🟡</td><td>自由文本输入（<a href="file:///workspace/moneybook-gl1qher6/pages/inventory.py#L19">inventory.py:19</a>），无"最近使用"记忆</td></tr>
+<tr><td>§四</td><td>搜索 / 排序</td><td>🟡</td><td><code>list_inventory(keyword)</code> 支持但无搜索框；无排序</td></tr>
+<tr><td>§五</td><td>收藏夹：URL 自动抓标题/图标</td><td>❌</td><td><code>add_bookmark(..., icon=None)</code> 恒为 None（<a href="file:///workspace/moneybook-gl1qher6/pages/bookmarks.py#L61">bookmarks.py:61</a>）</td></tr>
+<tr><td>§五</td><td>标签组织 / 搜索 / 浏览器打开</td><td>🟡</td><td>标签仅逗号字符串可存可搜；无标签筛选 UI</td></tr>
+<tr><td>§六</td><td>主密码解锁 + 强提醒 + 不再提醒</td><td>✅</td><td><a href="file:///workspace/moneybook-gl1qher6/pages/secrets.py#L53-L99">secrets.py:53-99</a></td></tr>
+<tr><td>§六</td><td>闲置 5 分钟自动锁</td><td>❌</td><td><code>AUTO_LOCK_SEC</code> 定义（<a href="file:///workspace/moneybook-gl1qher6/pages/secrets.py#L20">secrets.py:20</a>）但无任何定时器/比较逻辑</td></tr>
+<tr><td>§六</td><td>点击复制，5 秒后自动隐藏</td><td>❌</td><td><code>_copy()</code> 只写剪贴板并改文案（<a href="file:///workspace/moneybook-gl1qher6/pages/secrets.py#L135-L141">secrets.py:135-141</a>），无清理定时器</td></tr>
+<tr><td>§六</td><td>TOTP 两步验证</td><td>❌</td><td>仅 <code>secret.totp</code> 列（<a href="file:///workspace/moneybook-gl1qher6/db.py#L143">db.py:143</a>），无生成/校验，无依赖</td></tr>
+<tr><td>§六</td><td>密码生成器 / 加密导出</td><td>❌</td><td>无实现</td></tr>
+<tr><td>§七</td><td>拖文件进小窗暂存</td><td>❌</td><td>无 <code>on_drop</code>；<code>stage_files()</code>（<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L211-L218">filepanel.py:211-218</a>）无调用方</td></tr>
+<tr><td>§七</td><td>批量选中 / 复制移动切换 / 冲突重命名</td><td>✅</td><td><a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L257-L292">filepanel.py:257-292</a>（未经真机验证）</td></tr>
+<tr><td>§七</td><td>目标文件夹快捷按钮</td><td>❌</td><td>仅"选择文件夹…"，无常用目录收藏（无对应表）</td></tr>
+<tr><td>§七</td><td>置顶 / 记住位置 / 吸附屏幕边缘</td><td>❌</td><td><code>_save_pos()</code> 无调用（<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L178-L180">filepanel.py:178-180</a>）、<code>_snap_edge()</code> 无调用（<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L164-L176">filepanel.py:164-176</a>）、无拖动事件</td></tr>
+</tbody>
+</table>
+
+<p><strong>矩阵结论</strong>：28 个功能点中 ✅ 5 个、🟡 10 个、❌ 13 个。缺口集中在三处：<em>安全相关（自动锁 / TOTP / 剪贴板）</em>、<em>文件相关（拖放 / 凭证图 / 附件备份）</em>、<em>平台相关（自启 / 置顶 / 主题语言）</em>。这三处恰好也是架构风险最高的三块，因此排期上必须"先立地基，再碰它们"。</p>
+
+<h3 id="s1-3">1.3 缺陷分级</h3>
+
+<p>分级口径：<span class="tag p0">P0</span> 阻断启动或必然丢数据；<span class="tag p1">P1</span> 需求承诺未兑现、发布前必须处理；<span class="tag p2">P2</span> 可维护性/一致性问题，随阶段顺手修。</p>
+
+<table>
+<thead><tr><th style="width:7%">编号</th><th style="width:9%">级别</th><th style="width:41%">问题</th><th style="width:43%">影响与依据</th></tr></thead>
+<tbody>
+<tr><td>B-01</td><td><span class="tag p0">P0</span></td><td><code>month_summary()</code> 返回 dict，调用方按元组解包</td><td>默认页 dashboard 首次渲染即 <code>ValueError</code>，应用不可用。<a href="file:///workspace/moneybook-gl1qher6/db.py#L246-L260">db.py:246-260</a> / <a href="file:///workspace/moneybook-gl1qher6/pages/dashboard.py#L42">dashboard.py:42</a> / <a href="file:///workspace/moneybook-gl1qher6/pages/ledger.py#L56">ledger.py:56</a>。已实测复现</td></tr>
+<tr><td>B-02</td><td><span class="tag p0">P0</span></td><td>DB/附件根目录取 <code>__file__</code> 所在目录</td><td>onefile 下写 <code>_MEIPASS</code> 只读目录；装到 Program Files 则不可写 → 发布版无法运行。<a href="file:///workspace/moneybook-gl1qher6/db.py#L23-L25">db.py:23-25</a></td></tr>
+<tr><td>B-03</td><td><span class="tag p0">P0</span></td><td>依赖版本无上界；Flet 触点分散在 8 个文件</td><td>构建不可复现；升级时改动面不可控。见 §4</td></tr>
+<tr><td>B-04</td><td><span class="tag p0">P0</span></td><td>无 schema 版本与迁移机制</td><td><code>CREATE TABLE IF NOT EXISTS</code> 对旧库不生效：加列/改约束静默失败 → 运行期 <code>no such column</code>。<a href="file:///workspace/moneybook-gl1qher6/db.py#L40-L160">db.py:40-160</a>。见 §3.3</td></tr>
+<tr><td>B-05</td><td><span class="tag p1">P1</span></td><td>备份是裸文件拷贝，且不含附件、无校验</td><td>WAL 开启后裸拷会截断；还原后附件路径失效。<a href="file:///workspace/moneybook-gl1qher6/db.py#L522-L539">db.py:522-539</a>。见 3.7</td></tr>
+<tr><td>B-06</td><td><span class="tag p1">P1</span></td><td>还原覆盖运行中的库，无版本校验</td><td>用旧版本库覆盖新库 → 列缺失；运行中连接仍指向旧 inode。<a href="file:///workspace/moneybook-gl1qher6/db.py#L533-L539">db.py:533-539</a></td></tr>
+<tr><td>B-07</td><td><span class="tag p1">P1</span></td><td>自启在打包形态下路径错误</td><td><code>_main_path()</code> 恒指向 <code>main.py</code>（<a href="file:///workspace/moneybook-gl1qher6/trayapi.py#L48-L51">trayapi.py:48-51</a>），exe 下把 exe 当解释器用 → 自启静默失败。见 5.4</td></tr>
+<tr><td>B-08</td><td><span class="tag p1">P1</span></td><td>无单实例保护</td><td>自启 + 手动双击 = 双进程同写一库，附件复制互相覆盖</td></tr>
+<tr><td>B-09</td><td><span class="tag p1">P1</span></td><td>页面状态放在 <code>build()</code> 闭包内</td><td>切页即重建：记账筛选月份、密码本解锁态、库存滚动位置全丢。<a href="file:///workspace/moneybook-gl1qher6/main.py#L49-L56">main.py:49-56</a>。见 2.3</td></tr>
+<tr><td>B-10</td><td><span class="tag p1">P1</span></td><td>密码本每次刷新全量解密</td><td>实测单次 PBKDF2 35.7ms；100 条记录一次 refresh ≈ 3.6s 卡 UI。<a href="file:///workspace/moneybook-gl1qher6/pages/secrets.py#L105-L133">secrets.py:105-133</a>。见 5.1</td></tr>
+<tr><td>B-11</td><td><span class="tag p1">P1</span></td><td>异常路径不 <code>close()</code>，无 <code>rollback</code></td><td>所有 CRUD 都 <code>conn=get_conn(); ...; conn.commit(); conn.close()</code>，无 <code>try/finally</code>；异常时连接泄漏、写锁残留 → 后续 <code>database is locked</code></td></tr>
+<tr><td>B-12</td><td><span class="tag p1">P1</span></td><td>未设 <code>busy_timeout</code>，未开 WAL</td><td>并发写直接抛 <code>locked</code>；README 声称 WAL 与实现不符。<a href="file:///workspace/moneybook-gl1qher6/db.py#L32-L37">db.py:32-37</a> vs <a href="file:///workspace/moneybook-gl1qher6/README.md#L124">README:124</a>。见 3.6</td></tr>
+<tr><td>B-13</td><td><span class="tag p1">P1</span></td><td>小窗：无拖放、无拖动、吸附未接线、位置未存</td><td>需求 §七 的核心交互全部不可用。见 5.2</td></tr>
+<tr><td>B-14</td><td><span class="tag p1">P1</span></td><td>小窗形态不满足"置顶常驻"</td><td>overlay 被主窗裁剪，最小化即消失。<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L109-L129">filepanel.py:109-129</a></td></tr>
+<tr><td>B-15</td><td><span class="tag p1">P1</span></td><td>勾选"不再提醒"后未真正抑制</td><td><code>secret_warn_dismissed</code> 写入（<a href="file:///workspace/moneybook-gl1qher6/pages/secrets.py#L70">secrets.py:70</a>）但从不读取</td></tr>
+<tr><td>B-16</td><td><span class="tag p2">P2</span></td><td><code>update_bookmark/update_secret</code> 用 f-string 拼列名</td><td>当前调用方受控，但接口天然可注入列名，应收敛为白名单。<a href="file:///workspace/moneybook-gl1qher6/db.py#L461-L468">db.py:461-468</a></td></tr>
+<tr><td>B-17</td><td><span class="tag p2">P2</span></td><td><code>ledger_category.name</code> 单列 UNIQUE 与"同名不同类型"冲突</td><td><code>INSERT OR IGNORE</code> 会静默丢弃收入/支出同名分类（如"其他"）。<a href="file:///workspace/moneybook-gl1qher6/db.py#L285-L290">db.py:285-290</a></td></tr>
+<tr><td>B-18</td><td><span class="tag p2">P2</span></td><td>低库存判定两套语义</td><td>UI 用 <code>quantity &lt;= low_stock</code>（<a href="file:///workspace/moneybook-gl1qher6/pages/inventory.py#L32">inventory.py:32</a>），数据层要求 <code>low_stock &gt; 0</code>（<a href="file:///workspace/moneybook-gl1qher6/db.py#L350-L357">db.py:350-357</a>）→ 阈值为 0 时数量为 0 也被标红</td></tr>
+<tr><td>B-19</td><td><span class="tag p2">P2</span></td><td>金额用 <code>REAL</code></td><td><code>SUM</code> 浮点累加误差，预算比较出现"0.01 之差"判超支</td></tr>
+<tr><td>B-20</td><td><span class="tag p2">P2</span></td><td><code>settings</code> 模块注释列出未实现的键</td><td>docstring 提到 <code>totp_enabled</code>/<code>last_unlock</code>（<a href="file:///workspace/moneybook-gl1qher6/settings.py#L13-L14">settings.py:13-14</a>），<code>DEFAULTS</code> 中不存在（<a href="file:///workspace/moneybook-gl1qher6/settings.py#L20-L28">settings.py:20-28</a>）</td></tr>
+<tr><td>B-21</td><td><span class="tag p2">P2</span></td><td><code>.gitignore</code> 未忽略附件目录</td><td>README 要求"附件不提交"，但忽略规则只有 <code>*.db</code> 系列；<code>moneybook_attachments/</code> 会被 <code>git add .</code> 带进去（属隐私数据）</td></tr>
+</tbody>
+</table>
+
+<div class="box">
+  <h4>为什么把 B-04（迁移）评为 P0 而不是 P1</h4>
+  <p>因为它的失败模式是<strong>静默</strong>的：<code>CREATE TABLE IF NOT EXISTS</code> 对已存在的表直接跳过，加列不报错、不加列也不报错，直到某次 <code>SELECT *</code> 揣着旧结构进入新代码才炸。学生用户的真实场景是"先在旧版记了三个月的账，再升级"——这正是旧库场景。没有版本线，第一次发版之后的任何表结构改动都等于赌运气。它在"当前能否启动"上不是第一优先，但在"能否发版"上是硬前提，因此与 P0 并列处理。</p>
+</div>
+<h2 id="s2"><span class="num">2</span>目标架构与分层</h2>
+
+<h3 id="s2-1">2.1 分层与依赖方向</h3>
+
+<p>现有代码只有两层：<code>pages</code> + <code>main</code> 直接吃 <code>db</code>。这在 2000 行时是合理的（少一层少一份样板），但需求矩阵里还有 13 个 ❌ 要补，其中凭证图片、借还、备份一致性都属于"跨表 + 文件系统"的复合操作。这类逻辑一旦写进 <code>pages/*</code>，就会变成 UI 里夹着 SQL 和 <code>shutil</code>，既无法测试也无法复用（备份、导入导出都要用）。因此引入一层很薄的<strong>应用服务层</strong>，只承担三件事：<em>事务边界、入参校验、跨表/跨文件的一致性</em>。</p>
+
+<figure>
+<svg viewBox="0 0 940 560" role="img" aria-label="MoneyBook 目标分层与依赖方向">
+  <defs>
+    <marker id="ar" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#3d4a5c"/>
+    </marker>
+    <marker id="arx" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#c8341a"/>
+    </marker>
+  </defs>
+
+  <!-- L1 -->
+  <rect x="40" y="28" width="600" height="92" rx="8" fill="#eaf1ff" stroke="#2f6feb" stroke-width="1.4"/>
+  <text x="54" y="50" font-size="13" font-weight="700" fill="#1c2a45">L1 · 表现层（只渲染 + 转发事件，不写 SQL）</text>
+  <g font-size="11" fill="#243"> 
+    <rect x="54" y="60" width="106" height="30" rx="5" fill="#fff" stroke="#9dbcf5"/><text x="66" y="80">dashboard</text>
+    <rect x="168" y="60" width="106" height="30" rx="5" fill="#fff" stroke="#9dbcf5"/><text x="180" y="80">ledger</text>
+    <rect x="282" y="60" width="106" height="30" rx="5" fill="#fff" stroke="#9dbcf5"/><text x="294" y="80">inventory</text>
+    <rect x="396" y="60" width="106" height="30" rx="5" fill="#fff" stroke="#9dbcf5"/><text x="408" y="80">bookmarks</text>
+    <rect x="510" y="60" width="106" height="30" rx="5" fill="#fff" stroke="#9dbcf5"/><text x="522" y="80">secrets</text>
+  </g>
+  <text x="54" y="110" font-size="11.5" fill="#3d4a5c">main.py：外壳 + NAV_ITEMS 注册表 + 路由；filepanel.py：PanelHost 的视图部分</text>
+
+  <!-- L2 -->
+  <rect x="40" y="150" width="600" height="100" rx="8" fill="#eafaf0" stroke="#1a7f37" stroke-width="1.4"/>
+  <text x="54" y="172" font-size="13" font-weight="700" fill="#12402a">L2 · 应用服务（事务边界 · 校验 · 跨表/跨文件一致性）</text>
+  <g font-size="11" fill="#243">
+    <rect x="54" y="182" width="184" height="28" rx="5" fill="#fff" stroke="#a8ddba"/><text x="64" y="201">ledger_service</text>
+    <rect x="246" y="182" width="184" height="28" rx="5" fill="#fff" stroke="#a8ddba"/><text x="256" y="201">inventory_service</text>
+    <rect x="438" y="182" width="184" height="28" rx="5" fill="#fff" stroke="#a8ddba"/><text x="448" y="201">bookmark_service</text>
+    <rect x="54" y="214" width="184" height="28" rx="5" fill="#fff" stroke="#a8ddba"/><text x="64" y="233">secrets_service</text>
+    <rect x="246" y="214" width="184" height="28" rx="5" fill="#fff" stroke="#a8ddba"/><text x="256" y="233">backup_service</text>
+    <rect x="438" y="214" width="184" height="28" rx="5" fill="#fff" stroke="#a8ddba"/><text x="448" y="233">attachment_service</text>
+  </g>
+
+  <!-- L3 -->
+  <rect x="40" y="280" width="600" height="104" rx="8" fill="#fff8e6" stroke="#9a6700" stroke-width="1.4"/>
+  <text x="54" y="302" font-size="13" font-weight="700" fill="#4a3300">L3 · 数据访问（连接/迁移/仓储；不含业务判断）</text>
+  <g font-size="11" fill="#243">
+    <rect x="54" y="312" width="140" height="28" rx="5" fill="#fff" stroke="#e3cd8a"/><text x="64" y="331">conn.py</text>
+    <rect x="202" y="312" width="140" height="28" rx="5" fill="#fff" stroke="#e3cd8a"/><text x="212" y="331">schema.py（迁移）</text>
+    <rect x="350" y="312" width="140" height="28" rx="5" fill="#fff" stroke="#e3cd8a"/><text x="360" y="331">repo_ledger.py</text>
+    <rect x="498" y="312" width="124" height="28" rx="5" fill="#fff" stroke="#e3cd8a"/><text x="508" y="331">repo_secret.py</text>
+    <rect x="54" y="346" width="140" height="28" rx="5" fill="#fff" stroke="#e3cd8a"/><text x="64" y="365">repo_inventory</text>
+    <rect x="202" y="346" width="140" height="28" rx="5" fill="#fff" stroke="#e3cd8a"/><text x="212" y="365">repo_bookmark</text>
+    <rect x="350" y="346" width="140" height="28" rx="5" fill="#fff" stroke="#e3cd8a"/><text x="360" y="365">repo_setting</text>
+    <rect x="498" y="346" width="124" height="28" rx="5" fill="#fff" stroke="#cfd8e3"/><text x="508" y="365" fill="#7a8694">（预留）</text>
+  </g>
+
+  <!-- SQLite -->
+  <rect x="40" y="418" width="600" height="52" rx="8" fill="#f1f4f8" stroke="#5b6673" stroke-width="1.4"/>
+  <text x="54" y="440" font-size="12.5" font-weight="700" fill="#1c2128">SQLite 单文件 moneybook.db</text>
+  <text x="54" y="459" font-size="11" fill="#5b6673">PRAGMA user_version = N · journal_mode = WAL · foreign_keys = ON · %APPDATA%\MoneyBook\</text>
+  <text x="660" y="440" font-size="11" fill="#5b6673">附件：attachments/</text>
+  <text x="660" y="459" font-size="11" fill="#5b6673">（与 DB 分离，靠服务层保证一致）</text>
+
+  <!-- right column -->
+  <rect x="680" y="28" width="230" height="118" rx="8" fill="#fdeeeb" stroke="#c8341a" stroke-width="1.3"/>
+  <text x="694" y="50" font-size="12.5" font-weight="700" fill="#7a1f0c">L4 · 加密层 crypto.py</text>
+  <text x="694" y="70" font-size="11" fill="#5b2a1f">纯函数 · 无全局状态</text>
+  <text x="694" y="88" font-size="11" fill="#5b2a1f">不 import flet / db</text>
+  <text x="694" y="108" font-size="11" fill="#5b2a1f">只负责：派生 / 加解密 /</text>
+  <text x="694" y="124" font-size="11" fill="#5b2a1f">密文格式编解码</text>
+
+  <rect x="680" y="166" width="230" height="150" rx="8" fill="#f4f0ff" stroke="#6b49c9" stroke-width="1.3"/>
+  <text x="694" y="188" font-size="12.5" font-weight="700" fill="#33206b">L5 · 平台适配 platform_win/</text>
+  <text x="694" y="208" font-size="11" fill="#3b3060">paths.py  数据/附件/日志路径</text>
+  <text x="694" y="226" font-size="11" fill="#3b3060">autostart.py  注册表 Run</text>
+  <text x="694" y="244" font-size="11" fill="#3b3060">clipboard_files.py  CF_HDROP</text>
+  <text x="694" y="262" font-size="11" fill="#3b3060">screen.py  工作区 / DPI</text>
+  <text x="694" y="280" font-size="11" fill="#3b3060">mutex.py  单实例</text>
+  <text x="694" y="302" font-size="10.5" fill="#6b628c">全部带非 Windows 空实现</text>
+
+  <rect x="680" y="336" width="230" height="96" rx="8" fill="#f6f8fa" stroke="#5b6673" stroke-width="1.2"/>
+  <text x="694" y="358" font-size="12.5" font-weight="700" fill="#1c2128">L6 · 工具 utils/</text>
+  <text x="694" y="378" font-size="11" fill="#5b6673">i18n.py · export.py · time.py</text>
+  <text x="694" y="396" font-size="11" fill="#5b6673">log.py（滚动日志，脱敏）</text>
+
+  <!-- arrows -->
+  <line x1="340" y1="120" x2="340" y2="148" stroke="#3d4a5c" stroke-width="1.8" marker-end="url(#ar)"/>
+  <line x1="340" y1="250" x2="340" y2="278" stroke="#3d4a5c" stroke-width="1.8" marker-end="url(#ar)"/>
+  <line x1="340" y1="384" x2="340" y2="416" stroke="#3d4a5c" stroke-width="1.8" marker-end="url(#ar)"/>
+
+  <path d="M642,196 L664,196 L664,90 L678,90" fill="none" stroke="#3d4a5c" stroke-width="1.5" marker-end="url(#ar)"/>
+  <text x="600" y="140" font-size="10.5" fill="#3d4a5c">加解密</text>
+
+  <path d="M642,228 L664,228 L664,246 L678,246" fill="none" stroke="#3d4a5c" stroke-width="1.5" marker-end="url(#ar)"/>
+  <text x="600" y="270" font-size="10.5" fill="#3d4a5c">平台能力</text>
+
+  <path d="M640,52 L664,52 L664,370 L678,370" fill="none" stroke="#3d4a5c" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#ar)"/>
+  <text x="630" y="298" font-size="10.5" fill="#3d4a5c">t()</text>
+
+  <!-- 禁止的依赖方向（集中在底部说明，避免压住分层框图） -->
+  <g font-size="10.5" fill="#c8341a" font-weight="700">
+    <text x="40" y="500">✗ pages → sqlite3　✗ crypto → flet / db　✗ data → services　✗ 任何层 → pages</text>
+  </g>
+  <text x="40" y="524" font-size="11" fill="#5b6673">依赖只能自上而下；横向能力（L4/L5/L6）只被上层单向调用，不得回调上层。</text>
+  <text x="40" y="544" font-size="11" fill="#5b6673">"✗" 项由 CI 脚本 grep 校验（见 2.6），不靠自觉。</text>
+</svg>
+<figcaption>图 1 · 目标分层与单向依赖。L2 是新增的一层，也是唯一的"有业务判断权"的层；L3 只做 SQL 与迁移。</figcaption>
+</figure>
+
+<table>
+<thead><tr><th style="width:14%">层</th><th style="width:30%">允许做</th><th style="width:26%">禁止做</th><th style="width:30%">现有代码的归属迁移</th></tr></thead>
+<tbody>
+<tr><td>L1 表现层</td><td>控件树、事件转发、格式化显示、i18n 取词</td><td>SQL、文件 IO、加解密、<code>shutil</code>、长时间阻塞</td><td><code>main.py</code>、<code>pages/*</code>、<code>filepanel.py</code> 的 UI 部分</td></tr>
+<tr><td>L2 应用服务</td><td>事务编排、入参校验、跨表一致性、调用 L4/L5/L6</td><td><code>ft.*</code> 控件、直接写 SQL 字符串</td><td>新增。把 <code>db.month_summary/category_breakdown/change_inventory</code> 的聚合与不变式上移</td></tr>
+<tr><td>L3 数据访问</td><td>单表 CRUD、迁移脚本、连接与 PRAGMA</td><td>业务规则（如"低库存=几"）、UI 文案</td><td><code>db.py</code> 拆为 <code>conn.py / schema.py / repo_*.py</code></td></tr>
+<tr><td>L4 加密</td><td>KDF、AEAD、密文格式版本化</td><td>持久化、主密码策略、UI 提示</td><td><code>crypto.py</code> 基本不动（只加格式版本与 AAD）</td></tr>
+<tr><td>L5 平台适配</td><td>win32/注册表/剪贴板/屏幕/互斥量</td><td>业务逻辑、控件</td><td>新增；吸收 <code>trayapi.py</code>、<code>filepanel</code> 里的 <code>tkinter</code> 与屏幕换算</td></tr>
+<tr><td>L6 工具</td><td>无状态纯函数、文案表、格式化</td><td>依赖任何上层</td><td><code>utils/i18n.py</code>、<code>utils/export.py</code></td></tr>
+</tbody>
+</table>
+
+<h3 id="s2-2">2.2 目标目录结构</h3>
+
+<pre><code>moneybook/
+├─ main.py                  # 外壳：窗口、NAV_ITEMS 注册表、路由、全局 Session
+├─ ui/
+│  ├─ kit.py                # ★ Flet 触点唯一出口（颜色/图标/常用控件工厂）
+│  ├─ shell.py              # 侧边栏 + 内容区 + 顶部栏
+│  └─ panel_view.py         # 小窗的控件树（与 host 解耦）
+├─ pages/                   # 只保留 build(ctx) 与控件组装
+│  ├─ dashboard.py  ledger.py  inventory.py  bookmarks.py  secrets.py
+├─ services/
+│  ├─ ledger_service.py     # 汇总/预算/凭证一致性
+│  ├─ inventory_service.py  # 数量变更 + 流水 + 借还联动
+│  ├─ bookmark_service.py   # 抓标题（离线降级）
+│  ├─ secrets_service.py    # 会话密钥、锁定、改主密码
+│  ├─ attachment_service.py # 图片落盘/缩略图/孤儿清理
+│  └─ backup_service.py     # 在线备份 + 附件清单 + 版本校验
+├─ data/
+│  ├─ conn.py               # 连接工厂 + PRAGMA + tx() 上下文
+│  ├─ schema.py             # SCHEMA_VERSION + MIGRATIONS + migrate()
+│  └─ repo_ledger.py  repo_inventory.py  repo_bookmark.py  repo_secret.py  repo_setting.py
+├─ platform_win/
+│  ├─ paths.py  autostart.py  clipboard_files.py  screen.py  mutex.py
+├─ crypto.py                # 保持纯函数
+├─ settings.py              # 保留为 KV 门面（转发到 repo_setting）
+├─ utils/                   # i18n.py  export.py  log.py
+└─ docs/                    # 本文档与发布检查单</code></pre>
+
+<p><strong>取舍说明</strong>：目录层级从 3 层（根 + pages + utils）变成 8 个包，会带来"改一个功能要动 3 个文件"的成本。这个成本是刻意的——因为剩下 13 个未实现功能里，有 9 个需要跨表或跨文件系统操作（借还联动数量、凭证图与记录同删、备份含附件、改主密码全量重加密）。把这些放进 <code>pages/*</code> 会让每个页面各自实现一遍事务，最终出现"记账页能删图、导出的库里图还在"这类不一致。<em>备选方案</em>：只在 <code>db.py</code> 内部加函数、不拆包（成本最低），但 <code>db.py</code> 已 539 行且已承担聚合与备份，继续加会长成 1500 行的上帝模块，测试与打包都受拖累。折中做法见 2.5：<strong>先拆 <code>conn/schema</code>（收益最高、风险最低），服务层按需增量提取</strong>。</p>
+
+<h3 id="s2-3">2.3 页面注册契约：NAV_ITEMS 与 build(page)</h3>
+
+<h4>现状与它埋的三个雷</h4>
+
+<p>当前注册方式是四元组，路由是"每次点击都 <code>build</code> 一次"：</p>
+
+<pre><code># main.py:22-28
+NAV_ITEMS = [
+    ("dashboard", "仪表盘", ft.icons.DASHBOARD_OUTLINED, dashboard),
+    ...
+]
+
+# main.py:49-56
+def switch(key):
+    mod = dict((k, m) for k, _, _, m in NAV_ITEMS).get(key)
+    if not mod or not hasattr(mod, "build"):
+        content.content = ft.Text("模块开发中…")
+        page.update()
+        return
+    content.content = mod.build(page)   # ← 每次切页重建整棵控件树
+    page.update()</code></pre>
+
+<table>
+<thead><tr><th style="width:22%">雷</th><th style="width:39%">机制</th><th style="width:39%">后果</th></tr></thead>
+<tbody>
+<tr><td>状态随重建丢失</td><td>页面状态保存在 <code>build(page)</code> 的闭包里：<code>ledger.py:24</code> 的 <code>state={"month":...}</code>、<code>secrets.py:24</code> 的 <code>state={"unlocked":False,...}</code></td><td>切到库存再回记账 → 筛选月份重置为当月；密码本每次进页都重新要求输入主密码（<em>行为上像"过度加锁"，但真正的问题是它让"自动锁定"永远无法正确实现</em>）</td></tr>
+<tr><td>标题硬编码中文</td><td><code>NAV_ITEMS</code> 第二项是字面量"仪表盘"</td><td>需求 §二.6 的中英切换无处落地：即便接入 <code>i18n</code>，导航仍只能是中文</td></tr>
+<tr><td>注册表无元信息</td><td>只有 key/label/icon/module</td><td>无法表达"此页需要解锁""此页需要读写磁盘""此页有未保存修改"等路由前条件，也无法做权限/生命周期管理</td></tr>
+</tbody>
+</table>
+
+<h4>目标契约</h4>
+
+<p>把四元组换成 <code>PageSpec</code>，把 <code>build(page)</code> 换成 <code>build(ctx)</code>，并显式声明生命周期。要点是<strong>把"页面实例"从"控件树"里解耦出来</strong>：控件树可以被丢弃重建，页面对象（持有状态）必须活到下一次进入。</p>
+
+<pre><code># main.py —— 注册表
+@dataclass(frozen=True)
+class PageSpec:
+    key: str                      # 唯一键，同时用于 settings 记忆上次停留页
+    title_key: str                # i18n key，如 "nav.ledger"
+    icon: str                     # ui.kit 里的图标名（不直接引 ft.icons）
+    factory: Callable[[AppContext], Page]   # 返回 Page 实例
+    order: int = 0
+    requires_unlock: bool = False # 密码本：进入前检查 secrets_service.is_unlocked()
+    keeps_state: bool = True      # False = 每次进入重建（如仪表盘，需刷新聚合）
+
+NAV_ITEMS: list[PageSpec] = [
+    PageSpec("dashboard", "nav.dashboard", "dashboard", DashboardPage, 10, keeps_state=False),
+    PageSpec("ledger",    "nav.ledger",    "wallet",    LedgerPage,    20),
+    PageSpec("inventory", "nav.inventory", "inventory", InventoryPage, 30),
+    PageSpec("bookmarks", "nav.bookmarks", "bookmarks", BookmarksPage, 40),
+    PageSpec("secrets",   "nav.secrets",   "key",       SecretsPage,   50, requires_unlock=True),
+]</code></pre>
+
+<pre><code># pages/base.py —— 页面基类：契约的唯一出处
+class Page:
+    def __init__(self, ctx): self.ctx = ctx; self._root = None
+    def build(self) -> ft.Control:            # 幂等；可被重复调用以刷新
+        if self._root is None: self._root = self._compose()
+        return self._root
+    def on_enter(self): ...                   # 每次进入
+    def on_leave(self): ...                   # 离开（可存草稿、停定时器）
+    def refresh(self): ...                    # 数据变更后局部刷新，避免整树重建
+    def _compose(self) -> ft.Control: raise NotImplementedError</code></pre>
+
+<p><strong>AppContext 提供什么</strong>（同时解决"页面直接 import db"的问题）：</p>
+
+<div class="kv">
+  <dt><code>ctx.page</code></dt><dd>Flet 的 <code>ft.Page</code>，仅用于 <code>update()</code>、对话框、剪贴板</dd>
+  <dt><code>ctx.svc</code></dt><dd>服务层门面：<code>ctx.svc.ledger</code>、<code>.inventory</code>、<code>.secrets</code>…（页面只认接口，不认 SQL）</dd>
+  <dt><code>ctx.i18n</code></dt><dd><code>ctx.i18n.t("ledger.add")</code>，语言切换后由 shell 重建导航与页面</dd>
+  <dt><code>ctx.settings</code></dt><dd>读写 KV，含主题/语言/小窗位置</dd>
+  <dt><code>ctx.session</code></dt><dd>应用级会话（登录态、解锁态、上次停留页），<strong>跨页面存活</strong></dd>
+  <dt><code>ctx.tasks</code></dt><dd>提交后台任务（<code>run_bg(fn, on_done)</code>），统一处理"不阻塞 UI"</dd>
+  <dt><code>ctx.events</code></dt><dd>进程内事件总线：<code>emit("ledger.changed")</code>，仪表盘订阅后自动刷新</dd>
+</div>
+
+<h4>兼容迁移：一条 shim 让 5 个页面逐个改造</h4>
+
+<p>不要一次性改完 5 个页面。在 <code>main.py</code> 的路由里加兼容分支，未改造的页面继续按老约定工作：</p>
+
+<pre><code>def resolve_entry(spec, ctx):
+    mod = spec.module
+    if hasattr(mod, "build_page"):        # 新约定优先
+        return mod.build_page(ctx)
+    if hasattr(mod, "build"):             # 旧约定：build(page)
+        return LegacyPageAdapter(mod, ctx)   # 内部只调 mod.build(ctx.page)
+    return NotFoundPage(ctx)</code></pre>
+
+<p>这样每个页面可以在自己的 PR 里独立切换，<code>main.py</code> 始终可运行。这是"渐进式架构"的关键手法：<strong>契约升级靠适配器，而不是靠一次性大改</strong>。</p>
+
+<h4>新页面接入检查单（写进 PR 模板）</h4>
+<ol class="tight">
+  <li>在 <code>NAV_ITEMS</code> 注册 <code>PageSpec</code>，<code>order</code> 不与既有冲突。</li>
+  <li><code>i18n</code> 的 <code>zh</code> 与 <code>en</code> 两张表都补齐 <code>title_key</code> 与用到的文案键；启动时做一次"键缺失"断言（缺 key 直接 fail fast，而不是静默回落中文）。</li>
+  <li>模块顶层<strong>不得</strong>执行数据库访问或文件 IO（import 副作用会让启动变慢且难测试）。</li>
+  <li><code>build()</code> 必须幂等：连续调用两次返回同一棵树，不重复订阅事件。</li>
+  <li><code>on_leave()</code> 必须停掉自己起的定时器/线程（否则切页后仍在跑）。</li>
+  <li>任何可能 &gt;100ms 的操作（加密、批量文件、网络抓标题）必须走 <code>ctx.tasks.run_bg</code>。</li>
+  <li>根控件带 <code>expand=True</code> 与 <code>scroll</code>，否则小窗口下内容被裁。</li>
+</ol>
+
+<h3 id="s2-4">2.4 状态归属与刷新策略</h3>
+
+<table>
+<thead><tr><th style="width:20%">状态</th><th style="width:34%">放哪里</th><th style="width:46%">理由</th></tr></thead>
+<tbody>
+<tr><td>筛选条件、滚动位置、输入草稿</td><td>页面实例字段（<code>self.month</code>）</td><td>只影响本页显示，切页保留、重启丢弃</td></tr>
+<tr><td>解锁态、会话密钥</td><td><code>AppContext.session</code>（进程级单例）</td><td>必须跨页面存活；自动锁定要能全局生效（见 5.1）</td></tr>
+<tr><td>主题、语言、小窗开关/位置、自启</td><td><code>setting</code> 表（经 <code>ctx.settings</code>）</td><td>需持久化，重启后仍生效</td></tr>
+<tr><td>业务数据</td><td>SQLite，唯一真相来源</td><td>页面不得缓存可推导的聚合值（预算余额等），每次进入重算</td></tr>
+<tr><td>跨页联动</td><td><code>ctx.events</code> 主题事件</td><td>记账新增后仪表盘需要刷新，不能让仪表盘轮询 DB</td></tr>
+</tbody>
+</table>
+
+<p><strong>刷新策略</strong>：现状是每个操作后 <code>refresh()</code> 重建 <code>list_col</code> 全部控件（如 <a href="file:///workspace/moneybook-gl1qher6/pages/ledger.py#L54-L81">ledger.py:54-81</a>）。在 1000 条记录时这会明显卡顿，也丢失滚动位置。约定：<em>单条增删 → 局部增删该行控件；筛选变化 → 重建列表；跨页变更 → 订阅事件重建</em>。列表超过 200 行时改用分页或 <code>ListView</code> 虚拟化。</p>
+
+<h3 id="s2-5">2.5 演进路径：三步走，不做大爆炸重构</h3>
+
+<p>拆包的风险是"改到一半跑不起来"。因此按<strong>可独立合并、每步都能发布</strong>的顺序推进：</p>
+
+<table>
+<thead><tr><th style="width:8%">步骤</th><th style="width:30%">动作</th><th style="width:30%">风险</th><th style="width:32%">完成标志</th></tr></thead>
+<tbody>
+<tr><td>①</td><td>只拆 <code>data/conn.py</code> + <code>data/schema.py</code>，<code>db.py</code> 保留为门面并把函数体改为转发</td><td>低：调用点签名不变，<code>pages</code> 一行不改</td><td><code>db.py</code> 里不再出现 <code>sqlite3.connect</code> 与 <code>CREATE TABLE</code>；迁移可跑</td></tr>
+<tr><td>②</td><td>新建 <code>services/</code>，先只搬"聚合与跨表"：<code>month_summary</code>、<code>category_breakdown</code>、<code>change_inventory</code>、备份/还原</td><td>中：若页面同时改刷新逻辑易回归</td><td>服务层函数有单元测试；页面改调 <code>ctx.svc.*</code>，不再 <code>import db</code></td></tr>
+<tr><td>③</td><td>引入 <code>AppContext</code> + <code>Page</code> 基类 + <code>PageSpec</code>，页面逐个迁移</td><td>中：旧页面靠适配器共存</td><td>5 个页面全部走新契约，删除 shim</td></tr>
+</tbody>
+</table>
+
+<div class="box dec">
+  <div class="lbl">决策</div>
+  <p><strong>不重写、不分叉、不引入框架。</strong>①不重写：现有 <code>db.py</code> 的 SQL 与 <code>crypto.py</code> 的算法本身没问题，重写只会引入新 bug；②不分叉：不做"v2 目录并行开发"，避免两套代码长期共存；③不引入 ORM/MVVM 框架：为 9 张表引入 SQLAlchemy 或 Flet 状态管理库，会把"学生可自行修改"这一产品定位变成负担（需求 §一 明确"低门槛，便于自己改"）。</p>
+</div>
+
+<h3 id="s2-6">2.6 依赖方向的机器校验</h3>
+
+<p>架构约定写在文档里会腐化，必须可执行。加一个 20 行的检查脚本进 CI（或 pre-commit），失败即阻断合并：</p>
+
+<pre><code># tools/check_layers.py（示意）
+RULES = [
+    ("pages/",        ["sqlite3", "shutil", "cryptography"], "页面不得直接碰存储/加密"),
+    ("crypto.py",     ["flet", "db", "data"],                "加密层必须纯净"),
+    ("data/",         ["flet", "pages", "services"],          "数据层不得反向依赖"),
+    ("platform_win/", ["flet", "pages"],                     "平台层不得依赖 UI"),
+]
+# 实现：ast 解析 import，命中即非零退出</code></pre>
+
+<p>同时给 <code>crypto.py</code> 加一条断言型单测：<code>import crypto</code> 后 <code>sys.modules</code> 中不含 <code>flet</code>。这条测试能挡住 90% 的"顺手在加密层加个 UI 提示"的腐化。</p>
+<h2 id="s3"><span class="num">3</span>数据架构</h2>
+
+<h3 id="s3-1">3.1 表清单与关系</h3>
+
+<p>9 张表，逻辑上分四组。关系本身是清楚的，问题出在<strong>约束太松</strong>（几乎全是弱类型 + 无 CHECK + 无索引），以及<strong>没有版本号</strong>。</p>
+
+<table>
+<thead><tr><th style="width:16%">表</th><th style="width:8%">组</th><th style="width:31%">关键列</th><th style="width:45%">关系 / 现状约束</th></tr></thead>
+<tbody>
+<tr><td><code>ledger</code></td><td>记账</td><td>date, amount(REAL), type, category, account, tags, note, attachment, created_at</td><td>无外键；<code>category</code> 存名字而非 id（分类改名后历史记录仍指旧名）</td></tr>
+<tr><td><code>ledger_category</code></td><td>记账</td><td>name(UNIQUE), type, is_default</td><td><code>name</code> 单列唯一 → 收支不能同名（B-17）</td></tr>
+<tr><td><code>ledger_budget</code></td><td>记账</td><td>month(PK, 'YYYY-MM'), amount</td><td>无格式约束；<code>set_budget</code> 无 UI</td></tr>
+<tr><td><code>inventory</code></td><td>库存</td><td>name, quantity(REAL), unit, location, low_stock, note</td><td><code>quantity</code> 可被减到负数（<a href="file:///workspace/moneybook-gl1qher6/db.py#L360-L367">db.py:360-367</a> 无下限判断）</td></tr>
+<tr><td><code>inventory_log</code></td><td>库存</td><td>item_id(FK), delta, note, created_at</td><td>FK → <code>inventory</code> ON DELETE CASCADE；<strong>无 item_id 索引</strong></td></tr>
+<tr><td><code>loan</code></td><td>库存</td><td>item_id(FK), borrower, loan_date, due_date, returned, return_date</td><td>FK 同上；<code>returned</code> 无 CHECK(0/1)；无索引；<strong>借出不扣数量</strong>（语义待定，见 3.2）</td></tr>
+<tr><td><code>bookmark</code></td><td>收藏</td><td>title, url, description, icon, tags, created_at</td><td>无唯一约束（同 URL 可重复收藏）；README 写的是 <code>note</code>（B-基线）</td></tr>
+<tr><td><code>secret</code></td><td>密码</td><td>title, username, password(BLOB), url, note, totp(BLOB)</td><td><code>password</code> 声明 BLOB，实际写 base64 字符串；无加密格式版本列</td></tr>
+<tr><td><code>setting</code></td><td>设置</td><td>key(PK), value</td><td>无 <code>updated_at</code>；值一律字符串，类型转换散在 <code>settings.py</code></td></tr>
+</tbody>
+</table>
+
+<h3 id="s3-2">3.2 逐表问题与目标修正</h3>
+
+<p>下表是迁移脚本要落地的具体差异（"目标 v2"指 §3.3 迁移链里的第 2 步）。标 <span class="tag p2">取舍</span> 的条目是刻意不做到"数据库范式完美"的地方——理由都写了，避免后人反复争论。</p>
+
+<table>
+<thead><tr><th style="width:16%">对象</th><th style="width:30%">现状问题</th><th style="width:34%">目标 v2 修正</th><th style="width:20%">取舍理由</th></tr></thead>
+<tbody>
+<tr><td><code>ledger.amount</code></td><td><code>REAL</code> 浮点累加误差；预算比较会出现"差 0.01 判超支"</td><td>新增 <code>amount_cents INTEGER</code>，迁移时 <code>CAST(ROUND(amount*100) AS INTEGER)</code>；保留 <code>amount</code> 一个版本作影子列，v3 再删</td><td><span class="tag p2">取舍</span>不用 <code>DECIMAL</code>：SQLite 无原生定点类型，<code>NUMERIC</code> 亲和性仍会转 REAL</td></tr>
+<tr><td><code>ledger.type</code></td><td>无约束，写错即为"第三条分支"（<code>month_summary</code> 里 else 分支当支出处理，<a href="file:///workspace/moneybook-gl1qher6/db.py#L254-L259">db.py:254-259</a>）</td><td><code>CHECK (type IN ('income','expense'))</code></td><td>—</td></tr>
+<tr><td><code>ledger.tags</code></td><td>逗号串，<code>LIKE '%x%'</code> 会误命中（"餐饮"命中"餐饮补贴"）</td><td>规范化为<strong>无空格逗号串 + 首尾加分隔符</strong>存储（<code>,a,b,</code>），查询用 <code>tags LIKE '%,a,%'</code></td><td><span class="tag p2">取舍</span>不建 <code>tag</code> 关联表：学生量级（&lt;1 万条）下多表 JOIN 的复杂度换不来收益；若将来要做标签统计再升级</td></tr>
+<tr><td><code>ledger.attachment</code></td><td>可存绝对路径（需求要求相对路径）；删除记录时不清理文件</td><td>强制相对 <code>attachments/</code> 的路径；新增 <code>attachment_service</code> 负责落盘与孤儿清理</td><td>—</td></tr>
+<tr><td><code>ledger.category</code></td><td>存名字，分类改名后历史数据"指向幽灵"</td><td>v2 保持存名字（低风险），但分类改名时<strong>同事务批量更新</strong> <code>ledger.category</code></td><td><span class="tag p2">取舍</span>不改为 <code>category_id</code> 外键：会让 CSV 导出、旧库迁移、UI 下拉三处同时变复杂，收益仅是"改名更优雅"</td></tr>
+<tr><td><code>ledger_category</code></td><td><code>name</code> 单列 UNIQUE 导致"其他"只能属于收入或支出之一；<code>INSERT OR IGNORE</code> 静默丢数据</td><td>改为 <code>UNIQUE(name, type)</code>；<code>add_category</code> 返回值区分"新增/已存在"</td><td>—</td></tr>
+<tr><td><code>ledger_budget.month</code></td><td>无格式校验</td><td><code>CHECK (month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]')</code></td><td>—</td></tr>
+<tr><td><code>inventory.quantity</code></td><td>可减成负数，UI 显示 <code>-3 瓶</code></td><td><code>CHECK (quantity &gt;= 0)</code>；<code>change_inventory</code> 在减库存前校验，不足则拒绝并提示</td><td><span class="tag p2">取舍</span>允许负库存（表示"欠"）在记账场景合理，但库存场景会掩盖误操作，选择拒绝</td></tr>
+<tr><td><code>inventory.low_stock</code></td><td>语义两处不一致（B-18）</td><td>统一为"<code>low_stock &gt; 0 且 quantity &lt;= low_stock</code> → 预警"，两条查询共用 <code>repo</code> 里同一个 SQL 片段</td><td>—</td></tr>
+<tr><td><code>loan</code></td><td>借出是否扣减 <code>inventory.quantity</code> 未定义；<code>returned</code> 无约束</td><td>明确业务规则：<strong>借出不扣库存</strong>（借出物仍在"我有什么"里），仅记录借还状态；<code>CHECK (returned IN (0,1))</code></td><td><span class="tag p2">取舍</span>扣减数量会让"借还"和"出入库"两套流水重复计数，学生场景更易混乱</td></tr>
+<tr><td><code>bookmark.url</code></td><td>无唯一约束；抓标题失败时 title 为空</td><td><code>UNIQUE(url)</code>（重复收藏时提示"已存在"）；title 为空时回落显示域名</td><td>—</td></tr>
+<tr><td><code>secret.password</code></td><td>声明 BLOB 实际写 base64 <code>str</code>；无格式版本</td><td>加 <code>enc_ver INTEGER DEFAULT 1</code>；密文仍以 TEXT 存 base64（见 5.1 的格式 v2），并把列类型改为 TEXT 以消除亲和性歧义</td><td><span class="tag p2">取舍</span>不存裸 bytes：BLOB 里塞 base64 字符串会让 <code>typeof()</code> 与调试工具误判，且 python sqlite3 对 bytes 的适配在多处需显式处理</td></tr>
+<tr><td><code>secret.totp</code></td><td>列存在但全链路未实现（无生成/校验/依赖）</td><td>存加密后的 Base32 密钥；展示时派生 6 位码并倒计时（见 5.1）</td><td>—</td></tr>
+<tr><td><code>setting</code></td><td>无法判断某项是"用户改过"还是"默认"</td><td>加 <code>updated_at TEXT</code>；<code>get()</code> 未命中时不写库（现状已如此），保持"懒写入"</td><td>—</td></tr>
+<tr><td>索引</td><td>仅主键与 UNIQUE 自带索引；<code>ledger_date</code>、<code>inventory_log.item_id</code>、<code>loan.item_id/returned</code> 全无</td><td>见 3.4 索引清单</td><td>—</td></tr>
+</tbody>
+</table>
+
+<h3 id="s3-3">3.3 旧库 schema 版本化迁移方案</h3>
+
+<div class="box risk">
+  <h4>为什么这是 P0</h4>
+  <p><code>init_db()</code> 的 <code>CREATE TABLE IF NOT EXISTS</code> 只能<strong>创建不存在的表</strong>。对已存在的表，它与"什么都不做"等价。于是：给 <code>ledger</code> 加一列 → 旧库里没有这列 → 新代码的 INSERT 指定该列 → <code>table ledger has no column named xxx</code>；给 <code>inventory</code> 加 CHECK → 旧库不生效 → 脏数据照样写进去，直到某天导出报表算错。更糟的是这两种失败<strong>都不在启动时暴露</strong>，而是在用户点"添加"时才炸。学生用户的典型路径恰好是"先用旧版记三个月，再覆盖安装新版"，所以这是发布路径上的硬阻断。</p>
+  <p>当前仓库没有任何迁移脚本，也没有 <code>user_version</code>，属于"零版本线"状态：<strong>第一次改表就是事故</strong>。</p>
+</div>
+
+<h4>① 版本号载体：<code>PRAGMA user_version</code></h4>
+
+<p>选它而不是自建 <code>schema_migrations</code> 表，理由：存在库文件头部、无需建表（避免"迁移框架本身也需要迁移"的递归问题）、读写各一行、跨 SQLite 版本稳定。代价是只能存一个整数、无法记录"哪个版本什么时候执行过"——后者用迁移日志文件补足即可。</p>
+
+<figure>
+<svg viewBox="0 0 940 560" role="img" aria-label="数据库迁移执行流程">
+  <defs>
+    <marker id="a2" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#3d4a5c"/>
+    </marker>
+    <marker id="a2r" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#c8341a"/>
+    </marker>
+  </defs>
+
+  <g font-size="12">
+    <rect x="40" y="18" width="272" height="34" rx="6" fill="#eaf1ff" stroke="#2f6feb"/>
+    <text x="54" y="40">① main() → schema.ensure()</text>
+
+    <rect x="40" y="66" width="272" height="40" rx="6" fill="#f6f8fa" stroke="#5b6673"/>
+    <text x="54" y="82">② 打开连接</text>
+    <text x="54" y="98" font-size="10.5" fill="#5b6673">isolation_level=None（手动事务）</text>
+
+    <rect x="40" y="120" width="272" height="40" rx="6" fill="#f6f8fa" stroke="#5b6673"/>
+    <text x="54" y="136">③ v = PRAGMA user_version</text>
+    <text x="54" y="152" font-size="10.5" fill="#5b6673">同时探测表清单与列差异</text>
+
+    <rect x="40" y="174" width="272" height="48" rx="6" fill="#fff8e6" stroke="#9a6700" stroke-dasharray="4 3"/>
+    <text x="54" y="194">④ 三分支判定</text>
+    <text x="54" y="211" font-size="10.5" fill="#5b6673">= N / &lt; N / &gt; N</text>
+
+    <rect x="40" y="236" width="272" height="44" rx="6" fill="#fdeeeb" stroke="#c8341a"/>
+    <text x="54" y="254">⑤ 迁移前快照</text>
+    <text x="54" y="270" font-size="10.5" fill="#7a1f0c">backup API → .bak.v{v}.{ts}</text>
+
+    <rect x="40" y="294" width="272" height="58" rx="6" fill="#eafaf0" stroke="#1a7f37"/>
+    <text x="54" y="312">⑥ 逐版本事务循环</text>
+    <text x="54" y="329" font-size="10.5" fill="#12402a">BEGIN IMMEDIATE → 迁移体</text>
+    <text x="54" y="345" font-size="10.5" fill="#12402a">→ 设 user_version → COMMIT</text>
+
+    <rect x="40" y="366" width="272" height="44" rx="6" fill="#f6f8fa" stroke="#5b6673"/>
+    <text x="54" y="384">⑦ integrity_check + foreign_key_check</text>
+    <text x="54" y="400" font-size="10.5" fill="#5b6673">+ 行数比对（迁移前后）</text>
+
+    <rect x="40" y="424" width="272" height="36" rx="6" fill="#eaf1ff" stroke="#2f6feb"/>
+    <text x="54" y="447">⑧ 开 WAL、恢复 PRAGMA、正常启动</text>
+
+    <rect x="40" y="474" width="272" height="52" rx="6" fill="#fdeeeb" stroke="#c8341a"/>
+    <text x="54" y="493">⑨ 任一步失败：ROLLBACK</text>
+    <text x="54" y="510" font-size="10.5" fill="#7a1f0c">→ 从快照恢复 → 提示并退出</text>
+  </g>
+
+  <g stroke="#3d4a5c" stroke-width="1.7" marker-end="url(#a2)" fill="none">
+    <line x1="176" y1="52" x2="176" y2="64"/>
+    <line x1="176" y1="106" x2="176" y2="118"/>
+    <line x1="176" y1="160" x2="176" y2="172"/>
+    <line x1="176" y1="222" x2="176" y2="234"/>
+    <line x1="176" y1="280" x2="176" y2="292"/>
+    <line x1="176" y1="352" x2="176" y2="364"/>
+    <line x1="176" y1="410" x2="176" y2="422"/>
+  </g>
+  <line x1="140" y1="458" x2="140" y2="472" stroke="#c8341a" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#a2r)"/>
+
+  <!-- right annotations -->
+  <g font-size="11.5">
+    <rect x="352" y="150" width="556" height="112" rx="8" fill="#fff" stroke="#d8dee6"/>
+    <text x="368" y="172" font-size="12" font-weight="700">④ 三个分支的处理</text>
+    <text x="368" y="194" fill="#1a7f37">v = SCHEMA_VERSION → 零写操作，直接跳到 ⑧（仅设 PRAGMA）</text>
+    <text x="368" y="214" fill="#9a6700">v &lt; SCHEMA_VERSION → 继续 ⑤⑥⑦</text>
+    <text x="368" y="234" fill="#c8341a">v &gt; SCHEMA_VERSION → 拒绝启动："数据库比程序新"</text>
+    <text x="368" y="252" font-size="10.5" fill="#5b6673">最后一条是降级保护：新版写过的库绝不允许旧版打开，否则静默丢列。</text>
+
+    <rect x="352" y="286" width="556" height="96" rx="8" fill="#fff" stroke="#d8dee6"/>
+    <text x="368" y="308" font-size="12" font-weight="700">⑥ 循环体的硬性约束</text>
+    <text x="368" y="328">· 一个版本 = 一个事务，禁止跨版本共用一个事务</text>
+    <text x="368" y="346">· 事务内只做 DDL/DML，<b>不做文件 IO</b>（长事务会锁住写者）</text>
+    <text x="368" y="364">· 同步写 <code>PRAGMA user_version = v</code>，与迁移体同生共死</text>
+
+    <rect x="352" y="404" width="556" height="122" rx="8" fill="#fff" stroke="#d8dee6"/>
+    <text x="368" y="426" font-size="12" font-weight="700">⑦ 三道验收，缺一不可</text>
+    <text x="368" y="446">1. <code>PRAGMA integrity_check</code> = ok（页级损坏）</text>
+    <text x="368" y="464">2. <code>PRAGMA foreign_key_check</code> 为空（级联断裂）</text>
+    <text x="368" y="482">3. 关键表迁移前后 <code>COUNT(*)</code> 一致（数据丢失）</text>
+    <text x="368" y="504" font-size="10.5" fill="#5b6673">第 3 项是"防手滑"的最后一道闸：表重建时忘了 INSERT 会被立刻发现。</text>
+  </g>
+</svg>
+<figcaption>图 2 · 迁移执行流程。关键设计是"先快照、再逐版本事务、最后三道验收"；任一环节失败都回到快照，且<strong>拒绝降级</strong>。</figcaption>
+</figure>
+
+<h4>② 旧库识别：把现有 9 张表定义为 v1 基线</h4>
+
+<p>难点在于现存用户库里 <code>user_version = 0</code>，无法区分"全新空库"与"旧版有数据的库"。方案是把 <code>init_db()</code> 现在的 DDL 定义为 <strong>v1 baseline</strong>，然后用"探测 + 幂等补齐"处理三种情况：</p>
+
+<table>
+<thead><tr><th style="width:22%">库状态</th><th style="width:34%">判定依据</th><th style="width:44%">动作</th></tr></thead>
+<tbody>
+<tr><td>文件不存在或 0 字节</td><td><code>not os.path.exists</code> / <code>getsize==0</code></td><td>执行 <code>_ddl_v1()</code> 建表 + seed + <code>user_version = SCHEMA_VERSION</code>（一步到位，不逐个跑历史迁移，省时间也避免历史脚本腐化）</td></tr>
+<tr><td>旧版库（有表，<code>v=0</code>）</td><td>存在 <code>ledger</code> 表</td><td>执行 <code>_ddl_v1()</code>（<code>CREATE IF NOT EXISTS</code>，天然幂等，可补齐历史版本缺的表）→ <code>user_version = 1</code> → 再跑 <code>2..N</code></td></tr>
+<tr><td>结构对不上的库</td><td><code>ledger</code> 的列集合与 v1 定义重合度 &lt; 70%</td><td><strong>拒绝迁移</strong>，提示"这不是 MoneyBook 的数据库或已损坏"，给出备份路径，不做任何写操作</td></tr>
+</tbody>
+</table>
+
+<p>第三条闸门很重要：用户可能把别的程序的 <code>.db</code> 误放到目录里。宁可拒绝，也不要"帮忙补表"——补出来的空表会让人以为数据被清空了。</p>
+
+<h4>③ 迁移代码骨架（可直接落地）</h4>
+
+<pre><code># data/schema.py
+SCHEMA_VERSION = 2
+
+def ensure(path):
+    fresh = (not os.path.exists(path)) or os.path.getsize(path) == 0
+    conn = sqlite3.connect(path, isolation_level=None)   # 手动事务
+    conn.row_factory = sqlite3.Row
+    try:
+        v = conn.execute("PRAGMA user_version").fetchone()[0]
+        _preflight(conn, fresh)          # 探测：空库 / 旧库 / 外来库
+        if v == SCHEMA_VERSION:
+            return conn
+        if v &gt; SCHEMA_VERSION:
+            raise SchemaTooNew(f"库版本 {v} &gt; 程序 {SCHEMA_VERSION}，请升级程序或恢复备份")
+
+        snap = snapshot(conn, tag=f"pre-migrate-v{v}")   # 见 3.7：用 backup API
+        for ver in range(v + 1, SCHEMA_VERSION + 1):
+            conn.execute("PRAGMA foreign_keys = OFF")    # 必须在事务外
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                MIGRATIONS[ver](conn)
+                conn.execute(f"PRAGMA user_version = {ver}")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                restore(snap)                            # 文件级回滚
+                raise MigrationFailed(ver)
+        _verify(conn)                                     # 三道验收
+        return conn
+    finally:
+        if conn: ...
+</code></pre>
+
+<p>三个易踩的坑，必须写进代码注释：</p>
+<ol class="tight">
+  <li><code>PRAGMA foreign_keys</code> <strong>在事务内设置无效</strong>（SQLite 会静默忽略），必须在 <code>BEGIN</code> 之前设 <code>OFF</code>，<code>COMMIT</code> 之后恢复 <code>ON</code>，并跑一次 <code>foreign_key_check</code> 兜底。</li>
+  <li><code>sqlite3</code> 模块默认 <code>isolation_level=""</code> 会自动开隐式事务，与手写 <code>BEGIN</code> 冲突并报 "cannot start a transaction within a transaction"。迁移连接必须显式 <code>isolation_level=None</code>。</li>
+  <li>Python 3.10 自带的 SQLite 是 3.37 左右，<code>DROP COLUMN</code>（3.35+）可用，但<strong>改列类型/加 CHECK 必须走"12 步表重建"</strong>，见下。</li>
+</ol>
+
+<h4>④ 改结构：12 步表重建（SQLite 官方流程）</h4>
+
+<pre><code>-- 以 ledger 加 CHECK 与 amount_cents 为例，全部包在一个事务里
+PRAGMA foreign_keys = OFF;            -- 事务外
+BEGIN IMMEDIATE;
+
+CREATE TABLE ledger_new (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    date         TEXT    NOT NULL CHECK (date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+    amount       REAL    NOT NULL,                       -- 影子列，v3 删除
+    amount_cents INTEGER NOT NULL CHECK (amount_cents &gt;= 0),
+    type         TEXT    NOT NULL CHECK (type IN ('income','expense')),
+    category     TEXT, account TEXT, tags TEXT, note TEXT, attachment TEXT,
+    created_at   TEXT    NOT NULL
+);
+
+INSERT INTO ledger_new (id, date, amount, amount_cents, type, category, account, tags, note, attachment, created_at)
+SELECT id, date, amount, CAST(ROUND(amount * 100) AS INTEGER), type, category, account, tags, note, attachment, created_at
+FROM ledger;
+
+DROP TABLE ledger;
+ALTER TABLE ledger_new RENAME TO ledger;   -- 注意：旧索引/触发器随 DROP 消失，必须重建
+CREATE INDEX idx_ledger_date ON ledger(date);
+CREATE INDEX idx_ledger_type_date ON ledger(type, date);
+
+PRAGMA user_version = 2;
+COMMIT;
+PRAGMA foreign_keys = ON;
+PRAGMA foreign_key_check;                  -- 必须为空</code></pre>
+
+<p><strong>为什么要重建而不是 <code>ALTER</code></strong>：SQLite 的 <code>ALTER TABLE</code> 只支持改名、加列、删列、改列名；<em>加 CHECK、改类型、改主键</em>都必须重建。重建期间 <code>AUTOINCREMENT</code> 的 <code>sqlite_sequence</code> 会跟着表名走——<code>DROP</code> 后序列丢失，重建后 id 可能被复用。若在意这一点（旧记录曾被删除时确有可能撞 id），迁移里补一句从 <code>MAX(id)</code> 回填序列。</p>
+
+<h4>⑤ 回退策略：三层</h4>
+
+<table>
+<thead><tr><th style="width:16%">层级</th><th style="width:30%">触发场景</th><th style="width:54%">动作</th></tr></thead>
+<tbody>
+<tr><td>事务级回退</td><td>某个迁移脚本抛异常</td><td><code>ROLLBACK</code>；该版本视为未执行；从快照恢复整个文件后退出，<strong>不尝试"跳过失败版本继续"</strong>（会造成版本断层）</td></tr>
+<tr><td>版本级回退</td><td>迁移成功但验收失败（行数不一致/完整性报错）</td><td>从 <code>.bak.v{v}.{ts}</code> 恢复；日志记录失败版本；提示用户回退到旧版程序</td></tr>
+<tr><td>发布级回退</td><td>新版有功能性缺陷需退回旧版</td><td>旧版遇到 <code>v &gt; SCHEMA_VERSION</code> 会拒绝启动并提示 —— 这是<strong>刻意的</strong>。用户需先"恢复备份"（备份里是旧 schema），再运行旧版。发布说明必须写清这一步</td></tr>
+</tbody>
+</table>
+
+<div class="box warn">
+  <h4>不做"自动降级"是产品决策，不是偷懒</h4>
+  <p>自动降级的唯一实现方式是"删掉新加的列/表"。一旦用户在新版里录了三个月的数据，降级就会把这些数据<strong>静默删除</strong>。对学生用户来说，"程序打不开 + 明确提示怎么恢复"远好于"程序打开了 + 数据悄悄少了一半"。因此：<strong>禁止自动降级，只提供带提示的手工恢复路径</strong>。</p>
+</div>
+
+<h4>⑥ 迁移链规划（现在就把 4 个版本号占住）</h4>
+
+<table>
+<thead><tr><th style="width:8%">版本</th><th style="width:34%">内容</th><th style="width:22%">破坏性</th><th style="width:36%">验收要点</th></tr></thead>
+<tbody>
+<tr><td>v1</td><td>现有 9 表基线（等价于今天的 <code>init_db()</code>）</td><td>无（只补齐缺失表）</td><td>旧库打开后 <code>user_version=1</code>，数据条数不变</td></tr>
+<tr><td>v2</td><td><code>amount_cents</code> + CHECK 约束 + <code>(name,type)</code> 唯一 + 索引 + 附件路径相对化 + <code>setting.updated_at</code></td><td>有（表重建）</td><td>金额逐条对账<br><code>ROUND(old*100) == new</code>；分类同名冲突自动改名而非丢弃</td></tr>
+<tr><td>v3</td><td><code>secret.enc_ver</code> + 加密格式 v2（master salt 存 setting）+ <code>totp</code> 结构化；删除 <code>ledger.amount</code> 影子列</td><td>有（需重加密）</td><td>全部密文可解；改主密码后仍可解；影子列删除前做一次全量导出留档</td></tr>
+<tr><td>v4</td><td><code>panel_target</code>（小窗常用目录）+ 可选的 <code>ledger_attachment</code> 多图</td><td>仅新增表</td><td>迁移可重复执行（幂等）</td></tr>
+</tbody>
+</table>
+
+<p>版本号一次占住的好处：并行开发的功能分支不会各自发明"v2"，冲突在编号上就暴露了。</p>
+<h3 id="s3-4">3.4 索引与查询基线</h3>
+
+<p>现在的查询模式很固定（按月筛、按关键字 LIKE、按 id 排序），加索引的收益直接可算：</p>
+
+<table>
+<thead><tr><th style="width:26%">索引</th><th style="width:38%">服务的查询</th><th style="width:36%">说明</th></tr></thead>
+<tbody>
+<tr><td><code>idx_ledger_date(date)</code></td><td><code>list_ledger(month)</code> 用 <code>date LIKE '2026-12%'</code>（<a href="file:///workspace/moneybook-gl1qher6/db.py#L222-L223">db.py:222-223</a>）</td><td><code>LIKE 'prefix%'</code> 能走索引；改成 <code>date &gt;= '2026-12-01' AND date &lt; '2027-01-01'</code> 更稳（避免格式脏数据漏查）</td></tr>
+<tr><td><code>idx_ledger_type_date(type, date)</code></td><td><code>month_summary</code>、<code>category_breakdown</code> 的 <code>GROUP BY type / category</code></td><td>覆盖索引，可免回表</td></tr>
+<tr><td><code>idx_ledger_category(category)</code></td><td>分类改名时的批量更新、按分类统计</td><td>—</td></tr>
+<tr><td><code>idx_inventory_log_item(item_id, id DESC)</code></td><td><code>list_inventory_log(item_id)</code>（<a href="file:///workspace/moneybook-gl1qher6/db.py#L377-L388">db.py:377-388</a>）</td><td>明细页按物品查流水</td></tr>
+<tr><td><code>idx_loan_item_returned(item_id, returned)</code></td><td><code>list_loans(only_unreturned)</code>（<a href="file:///workspace/moneybook-gl1qher6/db.py#L406-L415">db.py:406-415</a>）</td><td>JOIN 的驱动侧</td></tr>
+<tr><td><code>idx_bookmark_url(url)</code>（UNIQUE）</td><td>重复收藏检测</td><td>顺带做去重约束</td></tr>
+</tbody>
+</table>
+
+<p><strong>量级判断</strong>：学生场景三年数据量约 3000 条记账、200 条库存、500 条书签、100 条密码。这个量级下<em>不加索引也不会明显卡</em>，所以索引不是性能救命稻草，而是"让 <code>EXPLAIN QUERY PLAN</code> 结果可预期"的工程卫生。真正需要盯的是 <strong>LIKE 全表扫描 + 每条记录一次 PBKDF2</strong>（见 5.1），后者才是会被用户感知的卡顿。</p>
+
+<h3 id="s3-5">3.5 SQLite 连接 / 事务 / 线程约束</h3>
+
+<h4>现状事实</h4>
+
+<div class="kv">
+  <dt>连接方式</dt><dd>每次函数调用 <code>sqlite3.connect(DB_PATH)</code>，用完 <code>close()</code>（<a href="file:///workspace/moneybook-gl1qher6/db.py#L32-L37">db.py:32-37</a>），无连接池</dd>
+  <dt>线程</dt><dd>默认 <code>check_same_thread=True</code>：连接只能在创建它的线程里用。因为"用时才建"，目前不会触发跨线程异常</dd>
+  <dt>超时</dt><dd>未显式设置 → <code>timeout=5.0</code>（拿不到锁时最多等 5 秒后抛 <code>database is locked</code>）</dd>
+  <dt>事务</dt><dd>默认 <code>isolation_level=""</code>：DML 前自动 <code>BEGIN</code>，<code>commit()</code> 结束。多语句的原子性<em>碰巧</em>成立（如 <a href="file:///workspace/moneybook-gl1qher6/db.py#L360-L367">change_inventory</a> 的两条写入在同一个隐式事务里）</dd>
+  <dt>异常处理</dt><dd>全部是 <code>conn = get_conn(); ...; conn.commit(); conn.close()</code> 的直线代码，<strong>没有 try/finally</strong>，<strong>没有 rollback</strong></dd>
+  <dt>外键</dt><dd>每个连接都设 <code>PRAGMA foreign_keys = ON</code> —— 这点做对了，必须保留</dd>
+  <dt>WAL</dt><dd>未设置。README 说"WAL 模式"，实现里没有（<a href="file:///workspace/moneybook-gl1qher6/README.md#L124">README:124</a>）</dd>
+</div>
+
+<h4>三条必须写死的约束</h4>
+
+<div class="box dec">
+  <p><strong>约束 1 · 保持"每次调用新连接"，但必须包在上下文里。</strong>实测本机每次"新建连接 + 设 PRAGMA + 一次查询 + 关闭"耗时 <strong>0.276 ms</strong>（2000 次平均）。对一次用户点击来说完全可忽略，而它带来的好处是零跨线程陷阱、无连接状态污染、崩溃后无残留事务。代价是每次都要重新设 PRAGMA，必须用统一工厂而非散落各处。</p>
+</div>
+
+<pre><code># data/conn.py
+@contextlib.contextmanager
+def tx(write: bool = False):
+    """写操作走 IMMEDIATE，拿锁更早、失败更早；读操作走默认 DEFERRED。"""
+    conn = sqlite3.connect(DB_PATH, timeout=5.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA synchronous = NORMAL")     # WAL 下安全，见 3.6
+    try:
+        if write:
+            conn.execute("BEGIN IMMEDIATE")
+        yield conn
+        if write:
+            conn.execute("COMMIT")
+    except BaseException:
+        if write and conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()                                 # 无论如何都关，避免写锁残留
+</code></pre>
+
+<div class="box dec">
+  <p><strong>约束 2 · SQLite 是单写者，写操作必须串行化。</strong>同一时刻只允许一个写事务，第二个会等（<code>busy_timeout</code>）或失败（超时）。Flet 的事件回调可能并发（尤其是 <code>run_thread</code> 起来的后台任务），因此：<em>所有写路径都经过一个进程内 <code>threading.RLock</code></em>。这把锁不是为了性能，而是为了让"等锁"变成"排队"而不是"抛异常"，并且让业务层可以放心地写"读-改-写"逻辑（如"检查库存是否够，再扣减"）。</p>
+</div>
+
+<pre><code>_WRITE_LOCK = threading.RLock()
+
+@contextlib.contextmanager
+def write_tx():
+    with _WRITE_LOCK, tx(write=True) as conn:
+        yield conn</code></pre>
+
+<div class="box dec">
+  <p><strong>约束 3 · 回调里不许做长任务。</strong>现状所有回调都是同步的，PBKDF2（35.7ms/次）、批量文件复制、抓网页标题都会<strong>直接冻住整个界面</strong>（Flet 的事件处理在同一事件循环里）。约定：<code>&gt;100ms</code> 的操作走 <code>ctx.tasks.run_bg()</code>，结果通过 <code>page.update()</code> 回到 UI 线程；期间控件置 <code>disabled</code> 并显示进度，避免用户重复点击产生重复写入。</p>
+</div>
+
+<h4>连接模型对比</h4>
+
+<table>
+<thead><tr><th style="width:20%">模型</th><th style="width:26%">优点</th><th style="width:30%">缺点</th><th style="width:24%">结论</th></tr></thead>
+<tbody>
+<tr><td>每次新连接（现状）</td><td>无线程陷阱、无状态污染、实现最简单</td><td>每次 <code>0.28ms</code> 开销；每连接需重设 PRAGMA</td><td><strong>采用</strong>（封装进 <code>conn.tx()</code>）</td></tr>
+<tr><td>全局单连接 + 锁</td><td>省去重连；事务跨度可控</td><td>一旦某处漏了 commit，整个应用后续写入都卡在同一事务里；需要 <code>check_same_thread=False</code></td><td>否决：脆</td></tr>
+<tr><td>线程本地连接</td><td>天然线程隔离</td><td>无界线程会累积连接；仍需池化</td><td>否决：收益不抵复杂度</td></tr>
+<tr><td>连接池（<code>sqlite3</code> 手写）</td><td>复用、可控上限</td><td>桌面单用户没有吞吐压力</td><td>否决：过度设计</td></tr>
+</tbody>
+</table>
+
+<h3 id="s3-6">3.6 WAL 取舍</h3>
+
+<p>README 声称"SQLite，WAL 模式"（<a href="file:///workspace/moneybook-gl1qher6/README.md#L124">README:124</a>），代码里没有 <code>PRAGMA journal_mode</code>，<code>backup_to()</code> 里那句 <code>PRAGMA wal_checkpoint(FULL)</code> 还带了个 <code>if os.path.exists(DB_PATH+"-wal") else None</code> 的三元表达式（<a href="file:///workspace/moneybook-gl1qher6/db.py#L526">db.py:526</a>）——它永远不会执行，因为 WAL 没开就不会有 <code>-wal</code> 文件。这属于"照着文档写了个安慰剂"。</p>
+
+<table>
+<thead><tr><th style="width:18%">维度</th><th style="width:41%">DELETE（现状实际行为）</th><th style="width:41%">WAL（建议）</th></tr></thead>
+<tbody>
+<tr><td>读写并发</td><td>写时阻塞所有读，UI 轮询会卡</td><td>读不阻塞写，写入期间列表仍可刷新</td></tr>
+<tr><td>崩溃恢复</td><td>rollback journal，恢复能力正常</td><td>恢复更快，且不易产生半写页</td></tr>
+<tr><td>文件数量</td><td>1 个 <code>.db</code>（+ 临时 journal）</td><td><code>.db</code> + <code>.db-wal</code> + <code>.db-shm</code>，共 3 个</td></tr>
+<tr><td>备份复杂度</td><td>空闲时直接拷文件即可（仍不推荐）</td><td><strong>不能裸拷</strong>：必须 checkpoint 或用在线备份 API，否则丢已提交事务</td></tr>
+<tr><td>网络盘 / 同步盘</td><td>勉强可用</td><td>SHM 共享内存依赖，UNC 路径与 OneDrive 实时同步可能损坏</td></tr>
+<tr><td>写入速度</td><td>每次提交 fsync</td><td>顺序追加，批量写明显更快</td></tr>
+</tbody>
+</table>
+
+<div class="box dec">
+  <div class="lbl">决策</div>
+  <p><strong>开启 WAL</strong>，并同时做三件事把它带来的风险堵住：</p>
+  <ol class="tight">
+    <li><code>PRAGMA synchronous = NORMAL</code>。WAL 下 <code>NORMAL</code> 只在 checkpoint 时 fsync，崩溃最多丢最后一个事务，但不会有数据库损坏——这与需求"数据本地、单机、可接受极小回滚"一致。<code>FULL</code> 也安全，只是慢。</li>
+    <li>备份改走 <code>sqlite3.Connection.backup()</code> 在线备份 API（见 3.7），从此不再依赖文件拷贝，WAL 与否都正确。</li>
+    <li>启动时检测 DB 所在路径：若为 UNC（<code>\\server\...</code>）或包含 <code>OneDrive</code>/<code>Dropbox</code>/<code>坚果云</code> 等同步目录字串 → <strong>降级为 DELETE 模式</strong>并在设置页提示"检测到同步盘，已切换兼容模式"。这是真实会发生的场景（学生把整个文件夹放桌面且被 OneDrive 同步）。</li>
+  </ol>
+  <p><em>备选</em>：不改代码、只改 README 说"未启用 WAL"。成本最低，但放弃了读写并发与崩溃恢复的收益，而且 <code>backup_to()</code> 里那行死代码仍然留着误导后人。不选。</p>
+</div>
+
+<h3 id="s3-7">3.7 备份 / 还原与附件一致性</h3>
+
+<p>现状 <code>backup_to()</code> 是 <code>shutil.copyfile</code>，<code>restore_from()</code> 是"先把自己的库拷成 <code>.bak</code>，再用别人的库覆盖自己"（<a href="file:///workspace/moneybook-gl1qher6/db.py#L522-L539">db.py:522-539</a>）。两个函数都有正确性问题：</p>
+
+<table>
+<thead><tr><th style="width:14%">问题</th><th style="width:40%">机制</th><th style="width:46%">修法</th></tr></thead>
+<tbody>
+<tr><td>备份不含附件</td><td>只拷 <code>.db</code>；<code>attachment</code> 列里的相对路径在新机器上指向空目录</td><td>备份产物改为 <strong>zip</strong>：<code>moneybook.db</code> + <code>attachments/</code> + <code>manifest.json</code>（版本、时间、条数、附件数、sha256）</td></tr>
+<tr><td>备份可能撕裂</td><td>WAL 开启后裸拷 <code>.db</code> 会丢掉未 checkpoint 的事务；运行中拷贝还可能拷到半页</td><td>用 <code>src.backup(dst_conn)</code>（在线备份，SQLite 自己保证一致快照）；或 <code>VACUUM INTO 'file'</code>（3.27+，产出紧凑副本）</td></tr>
+<tr><td>还原不校验</td><td>不检查目标库版本、完整性、是否为本程序数据</td><td>还原前：①<code>integrity_check</code> ②读 <code>user_version</code>，<code>&gt; 当前程序</code> 则拒绝 ③<code>&lt; 当前程序</code> 则先迁移再启用 ④备份当前库</td></tr>
+<tr><td>还原后连接失效</td><td>覆盖文件时若有连接持有旧 inode，读取的还是旧数据</td><td>还原必须"<strong>关闭所有连接 → 替换文件 → 重开</strong>"；由于采用"每次调用新连接"，只需保证替换时无进行中的事务（用写锁串行化即可）</td></tr>
+<tr><td>还原失败留残局</td><td>覆盖一半失败 → 库损坏且 <code>.bak</code> 也已被覆盖</td><td>先写临时文件 <code>restore.tmp</code> → 校验 → <code>os.replace</code> 原子替换；<code>.bak</code> 命名带时间戳不覆盖旧备份</td></tr>
+<tr><td>孤儿附件</td><td>手动删记录、还原旧备份后，<code>attachments/</code> 里留下无主文件（含隐私图片）</td><td><code>attachment_service.collect_orphans()</code> 在启动时扫描并列入"待清理"，由用户确认后删除（不自动删，避免误删）</td></tr>
+</tbody>
+</table>
+
+<pre><code># services/backup_service.py —— 备份产物结构
+moneybook-backup-20261227-1030.zip
+├─ manifest.json      # {"app":"MoneyBook","schema":2,"created":"…","counts":{…},"sha256":"…"}
+├─ moneybook.db       # 由 conn.backup() 产出的一致副本
+└─ attachments/       # 与 db 中 attachment 相对路径一一对应
+
+# 还原步骤（顺序不能换）
+1. 解析 zip → 校验 manifest.sha256 与 schema 版本
+2. 在临时目录解出 db → integrity_check → foreign_key_check
+3. 若 schema &lt; 当前：在临时副本上跑迁移（不碰线上库）
+4. 关闭写锁 → 备份线上库为 .bak.{ts} → os.replace 替换 → 释放锁
+5. 迁移附件目录（缺失的文件列入报告，不静默忽略）
+6. 重开连接，逐表比对 counts 与 manifest</code></pre>
+
+<p><strong>为什么把附件放进 zip 是必要的</strong>：需求 §三 明确"凭证图片仅本机可见"，意味着这些图片<strong>只存在于这一台机器的这个目录</strong>。如果备份只含 <code>.db</code>，用户换电脑后所有"有凭证"标记都会变成坏链——而这恰恰是用户最不可能自己发现、最可能投诉的故障。</p>
+<h2 id="s4"><span class="num">4</span>Flet 版本兼容边界</h2>
+
+<p>这一节的目标不是"讨论要不要升级"，而是给出一个<strong>可复现的构建边界</strong>。因为现在的依赖声明实际上已经失效了。</p>
+
+<h3 id="s4-1">4.1 实测：<code>flet&gt;=0.21.0</code> 今天会装到什么</h3>
+
+<pre><code>$ pip index versions flet
+flet (1.1.4)
+Available versions: 1.1.4, 1.1.3, …, 0.86.5, …, 0.28.3, 0.28.2, 0.28.1,
+                   0.27.6, …, 0.24.1, 0.24.0, 0.23.2, …, 0.22.0, 0.21.2, …
+$ pip download flet==0.21.0
+ERROR: Could not find a version that satisfies the requirement flet==0.21.0</code></pre>
+
+<p>两个事实：<strong>（1）</strong> 声明下界 0.21.0，实际会解析到 <strong>1.1.4</strong>；<strong>（2）</strong> 连 0.21.0 这个版本本身在索引里都不存在（0.21.x 只到 0.21.2）。也就是说 <code>requirements.txt</code> 写的基线版本是一个从未被验证过的版本号。</p>
+
+<p>再看 1.1.4 的公开 API——我解包了 wheel 并直接探测：</p>
+
+<pre><code>&gt;&gt;&gt; import flet as ft          # 1.1.4
+&gt;&gt;&gt; ft.__version__
+'1.1.4'
+&gt;&gt;&gt; hasattr(ft, "app")
+False                        # ← main.py:121 的 ft.app(target=main) 直接 AttributeError
+&gt;&gt;&gt; # flet/__init__.py 的导出表里没有 "colors"，只有 "Colors"
+&gt;&gt;&gt; # 保留了小写别名：alignment / border / margin / padding / icons</code></pre>
+
+<p>更关键的是 1.1.x 换了编程模型：<code>flet/components/</code> 下有 <code>Component</code>、<code>use_state</code>、<code>use_effect</code>、<code>router</code>——一套 React 风格的声明式 API。这与现有"函数式 <code>build(page)</code> + 手动 <code>page.update()</code>"的写法是<strong>两个世代</strong>，不是改几个名字的事。</p>
+
+<h3 id="s4-2">4.2 触点清单与兼容状态</h3>
+
+<p>现有代码共有 6 类 Flet 触点，分散在 8 个文件。"✓"= 本次核对确认可用；"⚠"= 存在但语义可能变化，需真机复核；"✗"= 已确认不存在。</p>
+
+<table>
+<thead><tr><th style="width:25%">触点</th><th style="width:22%">出现位置</th><th style="width:11%">0.24.1</th><th style="width:12%">1.1.4</th><th style="width:30%">收敛动作</th></tr></thead>
+<tbody>
+<tr><td><code>ft.app(target=main)</code></td><td><a href="file:///workspace/moneybook-gl1qher6/main.py#L121">main.py:121</a></td><td>✓</td><td><span class="tag p0">✗</span></td><td>kit 暴露 <code>run(app_main)</code>，内部按版本分支</td></tr>
+<tr><td><code>ft.colors.*</code></td><td>dashboard / ledger / inventory / bookmarks / secrets / filepanel（约 30 处）</td><td>✓</td><td><span class="tag p0">✗</span></td><td>kit 定义<strong>语义色</strong>（<code>TEXT_MUTED</code>/<code>MONEY_IN</code>/<code>MONEY_OUT</code>/<code>CARD_BG</code>），页面不再直接引颜色</td></tr>
+<tr><td><code>ft.icons.*</code></td><td><a href="file:///workspace/moneybook-gl1qher6/main.py#L22-L28">main.py:22-28</a>、各页面按钮</td><td>✓</td><td>⚠</td><td>kit 用<strong>语义图标名</strong>（<code>"wallet"</code>/<code>"trash"</code>），映射表集中一处</td></tr>
+<tr><td><code>page.window.width/height/min_*</code></td><td><a href="file:///workspace/moneybook-gl1qher6/main.py#L36-L39">main.py:36-39</a>、<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L155-L173">filepanel.py:155-173</a></td><td>✓</td><td>⚠</td><td>窗口参数只允许出现在 <code>ui/shell.py</code> 与 <code>PanelHost</code></td></tr>
+<tr><td><code>page.overlay.append(Container(left,top))</code></td><td><a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L109-L129">filepanel.py:109-129</a></td><td>✓</td><td>⚠</td><td>收进 <code>OverlayPanelHost</code> 实现，页面不感知</td></tr>
+<tr><td><code>ft.Dropdown(options=[dropdown.Option(k,t)])</code></td><td><a href="file:///workspace/moneybook-gl1qher6/pages/ledger.py#L29-L45">ledger.py:29-45</a></td><td>✓</td><td>⚠</td><td>kit 工厂 <code>select(options, value)</code></td></tr>
+<tr><td><code>page.set_clipboard(text)</code></td><td><a href="file:///workspace/moneybook-gl1qher6/pages/secrets.py#L137">secrets.py:137</a></td><td>✓</td><td>⚠</td><td>封装成 <code>clipboard.write(text, clear_after=5)</code></td></tr>
+<tr><td><code>ft.ProgressBar(value=)</code>、<code>border.all</code>、<code>alignment.center</code>、<code>ScrollMode</code>、<code>FontWeight</code>、<code>KeyboardType</code></td><td>多处</td><td>✓</td><td>⚠</td><td>低频，迁移时逐个替换即可</td></tr>
+</tbody>
+</table>
+
+<h3 id="s4-3">4.3 版本锁定决策</h3>
+
+<div class="box dec">
+  <div class="lbl">决策 D4</div>
+  <p><strong>M0 阶段把 Flet 精确锁定在 0.24.1（经典 API 世代的最后一个补丁版），同时新建 <code>ui/kit.py</code> 作为唯一出口。</strong>理由：</p>
+  <ol class="tight">
+    <li>0.24.1 是"经典函数式 API"的最后一个稳定补丁版，现有代码（<code>ft.app</code>/<code>ft.colors</code>/<code>page.window</code>/<code>dropdown.Option</code>）在这一版上是<strong>原生写法</strong>，不需要改一行业务代码就能跑通。</li>
+    <li>再往后（0.25 → 0.28 → 0.80+ → 1.x）是连续的 API 世代更替，一次跨过去等于重写 UI 层；分散着跨过去等于长期维护两套写法。</li>
+    <li>0.24.x 起 <code>flet</code> 已拆为"元包 + runtime + desktop"，桌面运行需要额外安装 <code>flet-desktop</code>（wheel 里带 Flutter 客户端二进制，本次下载的 0.24.1 wheel 有 17MB）。打包问题在 §6 单独处理。</li>
+  </ol>
+  <p><em>被否的备选</em>：① 立即升级到 1.1.x——UI 层要改写、组件模型要换、打包链路要重做，直接卡死功能开发；② 锁 0.21.2——更接近文档写的下界，但缺后续修掉的若干窗口/拖拽问题，且没有收益；③ 不锁版本——就是现在的状态，构建不可复现。</p>
+</div>
+
+<pre><code># requirements.txt（精确钉住；版本号为示例，落地时以 pip freeze 的实际结果替换）
+flet==0.24.1          # 该版桌面客户端以 flet/bin/flet-&lt;platform&gt;.tar.gz 形式随包分发
+flet-runtime==0.24.1  # flet 的硬依赖，一并钉住
+cryptography==43.0.3
+pyotp==2.9.0          # TOTP（需求 §六）
+# 仅构建期
+pyinstaller==6.11.1</code></pre>
+
+<p><strong>注意一个版本分界</strong>：<code>flet-desktop</code> 这个独立包从 <strong>0.25.0</strong> 才开始发布（0.24.x 没有），所以 0.24.1 的桌面运行时是塞在 <code>flet</code> 自己的 wheel 里（本次下载的 wheel 为 <code>py3-none-manylinux_2_17</code> 平台标签，内含 <code>flet/bin/flet-linux-amd64.tar.gz</code> 约 14MB）。这直接决定了 §6 的打包方式，不能照抄 0.25+ 的教程。</p>
+
+<p><strong>保留升级窗口</strong>：若 M3 决定用"第二个 OS 窗口"实现悬浮小窗，而 0.24.1 不支持多窗口，则把升级当作<strong>独立里程碑</strong>处理——先只迁 <code>ui/kit.py</code> + <code>ui/shell.py</code>（触点已收敛，改动面可控），业务页面不动。这就是"先收敛、后升级"的价值：把一次全仓库改造压缩成两个文件的改造。</p>
+
+<h3 id="s4-4">4.4 升级/降级的验证流程</h3>
+
+<pre><code># 每次动版本都必须跑完这四步，缺一步不算通过
+1) rm -rf .venv &amp;&amp; python -m venv .venv &amp;&amp; pip install -r requirements.txt
+2) python -W error::DeprecationWarning main.py     # 有弃用警告即失败
+3) 五个页面逐个进入 + 小窗开关 + 主题/语言切换        # 冒烟
+4) pyinstaller 打包 → 在无 Python 的干净 Win10 虚机跑一遍</code></pre>
+
+<p>第 2 步是重点：<code>-W error::DeprecationWarning</code> 把"以后会坏"变成"现在就坏"。0.24.1 上应当<strong>零警告</strong>；将来升级时，警告列表就是迁移清单。</p>
+
+<h2 id="s5"><span class="num">5</span>关键流程设计</h2>
+
+<h3 id="s5-1">5.1 密码本：加密与自动锁定</h3>
+
+<h4>现状与三个实质问题</h4>
+
+<p>现有实现（<a href="file:///workspace/moneybook-gl1qher6/crypto.py#L39-L100">crypto.py:39-100</a> + <a href="file:///workspace/moneybook-gl1qher6/pages/secrets.py">secrets.py</a>）算法选型是<strong>对的</strong>：PBKDF2-HMAC-SHA256 20 万次 + AES-256-GCM + 每条密文自带 salt/nonce + 主密码不落盘。问题都在"用法"上：</p>
+
+<table>
+<thead><tr><th style="width:20%">问题</th><th style="width:44%">机制与实测</th><th style="width:36%">影响</th></tr></thead>
+<tbody>
+<tr><td>每个条目解密都重跑 KDF</td><td><code>decrypt()</code> 每次从密文里取 salt 再派生密钥（<a href="file:///workspace/moneybook-gl1qher6/crypto.py#L67-L83">crypto.py:67-83</a>）。实测单次 PBKDF2(200k) = <strong>35.7 ms</strong>（本机 5 次平均）</td><td>100 条记录的一次 <code>refresh()</code> ≈ <strong>3.6 s</strong>；且 <a href="file:///workspace/moneybook-gl1qher6/pages/secrets.py#L105-L133">secrets.py:105-133</a> 每次增删都全量 refresh → 界面明显卡死</td></tr>
+<tr><td>列表显示也解密</td><td>列表只显示 <code>••••••</code>（<a href="file:///workspace/moneybook-gl1qher6/pages/secrets.py#L122">secrets.py:122</a>），却把每条密码都解密出来塞进复制按钮的闭包（<a href="file:///workspace/moneybook-gl1qher6/pages/secrets.py#L125-L126">125-126</a>）</td><td>白算一遍 KDF，还把<strong>明文密码长期驻留在控件闭包里</strong>——内存泄露面被无谓放大</td></tr>
+<tr><td>自动锁定未接线</td><td><code>AUTO_LOCK_SEC</code> 定义了（<a href="file:///workspace/moneybook-gl1qher6/pages/secrets.py#L20">secrets.py:20</a>）但全文无引用；解锁态存在 <code>build()</code> 闭包里（<a href="file:///workspace/moneybook-gl1qher6/pages/secrets.py#L24">secrets.py:24</a>），切页即销毁</td><td>行为上"每次进页都要重输"（看起来像锁住了，实则没有超时概念）；一旦改成页面常驻/keep-alive，就变成<strong>永不锁定</strong>——两种都是错的</td></tr>
+</tbody>
+</table>
+
+<h4>目标：会话密钥 + 状态机</h4>
+
+<p>核心改动只有一句：<strong>解锁时派生一次密钥，会话期间复用</strong>；密文只携带 nonce，KDF 参数（salt、迭代次数、算法版本）成为"库级元数据"，存在 <code>setting</code> 表里。</p>
+
+<figure>
+<svg viewBox="0 0 940 420" role="img" aria-label="密码本锁定状态机">
+  <defs>
+    <marker id="a3" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#3d4a5c"/>
+    </marker>
+    <marker id="a3r" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#c8341a"/>
+    </marker>
+  </defs>
+
+  <rect x="30" y="50" width="168" height="66" rx="10" fill="#f6f8fa" stroke="#5b6673"/>
+  <text x="46" y="76" font-size="12.5" font-weight="700">S0 未初始化</text>
+  <text x="46" y="96" font-size="10.5" fill="#5b6673">setting 无 verifier</text>
+
+  <rect x="250" y="50" width="168" height="66" rx="10" fill="#fff8e6" stroke="#9a6700"/>
+  <text x="266" y="76" font-size="12.5" font-weight="700">S1 已锁定</text>
+  <text x="266" y="96" font-size="10.5" fill="#5b6673">session.key = None</text>
+
+  <rect x="470" y="50" width="168" height="66" rx="10" fill="#eaf1ff" stroke="#2f6feb"/>
+  <text x="486" y="76" font-size="12.5" font-weight="700">S2 解锁中</text>
+  <text x="486" y="96" font-size="10.5" fill="#5b6673">输入主密码 · 阻塞中</text>
+
+  <rect x="700" y="44" width="210" height="78" rx="10" fill="#eafaf0" stroke="#1a7f37" stroke-width="1.6"/>
+  <text x="716" y="70" font-size="12.5" font-weight="700" fill="#12402a">S3 已解锁</text>
+  <text x="716" y="90" font-size="10.5" fill="#12402a">session.key = 32B</text>
+  <text x="716" y="107" font-size="10.5" fill="#12402a">last_active 持续刷新</text>
+
+  <g stroke="#3d4a5c" stroke-width="1.7" fill="none" marker-end="url(#a3)">
+    <line x1="198" y1="83" x2="246" y2="83"/>
+    <line x1="418" y1="83" x2="466" y2="83"/>
+    <line x1="638" y1="83" x2="696" y2="83"/>
+  </g>
+  <g font-size="10.5" fill="#3d4a5c">
+    <text x="198" y="74">首次启动</text>
+    <text x="420" y="74">提交密码</text>
+    <text x="640" y="74">校验通过</text>
+  </g>
+
+  <!-- S2 -> S1 失败 -->
+  <path d="M554,116 C554,158 334,158 334,116" fill="none" stroke="#c8341a" stroke-width="1.6" marker-end="url(#a3r)"/>
+  <text x="404" y="176" font-size="10.5" fill="#c8341a">校验失败 / 退避 1s / 计数</text>
+
+  <!-- S0 -> S3 首次设置 -->
+  <path d="M114,50 C114,14 805,14 805,42" fill="none" stroke="#3d4a5c" stroke-width="1.6" stroke-dasharray="5 3" marker-end="url(#a3)"/>
+  <text x="360" y="30" font-size="10.5" fill="#3d4a5c">首次设置主密码成功（写入 verifier + kdf 参数，直接进入 S3）</text>
+
+  <!-- S3 -> S1 锁定 -->
+  <path d="M700,120 C520,236 334,236 334,120" fill="none" stroke="#c8341a" stroke-width="1.8" marker-end="url(#a3r)"/>
+  <text x="392" y="228" font-size="11" fill="#c8341a" font-weight="700">锁定：闲置超时 ⌛ / 手动点锁定 / 主窗最小化 / 切换页面离开</text>
+  <text x="392" y="246" font-size="10.5" fill="#c8341a">动作：key 逐字节清零 → 清空所有明文缓存 → 重建锁定视图</text>
+
+  <!-- tick -->
+  <rect x="30" y="286" width="880" height="106" rx="10" fill="#fcfdff" stroke="#d8dee6"/>
+  <text x="46" y="310" font-size="12" font-weight="700">自动锁定的实现要点（现状完全缺失）</text>
+  <text x="46" y="332" font-size="11" fill="#3d4a5c">① 会话对象 <b>AppSession</b> 挂在 AppContext 上（进程级单例），不再放在 build() 闭包 → 切页不丢、也不因切页而误锁</text>
+  <text x="46" y="352" font-size="11" fill="#3d4a5c">② 每 15s 一次的轻量 tick 比较 <b>now - last_active &gt; auto_lock_sec</b>；不用 <code>threading.Timer</code> 反复重启（易漏 cancel 导致误锁）</text>
+  <text x="46" y="372" font-size="11" fill="#3d4a5c">③ 任何输入事件（按键/点击/复制/搜索）刷新 last_active；只在密码本页可见时计时，不可见时立即锁</text>
+  <text x="46" y="392" font-size="11" fill="#5b6673">④ 默认 300s，可调 60/300/900/1800/永不；"永不"必须在设置页给出持续可见的风险提示</text>
+</svg>
+<figcaption>图 3 · 密码本锁定状态机。关键点：解锁态属于<strong>会话</strong>而非页面；锁定是"清密钥"而不是"隐藏控件"。</figcaption>
+</figure>
+
+<h4>密文格式 v2</h4>
+
+<table>
+<thead><tr><th style="width:14%">版本</th><th style="width:44%">结构</th><th style="width:42%">评价</th></tr></thead>
+<tbody>
+<tr><td>v1（现状）</td><td><code>base64( salt(16) ‖ nonce(12) ‖ ct ‖ tag(16) )</code>，每条自带 salt</td><td>可独立解密、无版本字节、KDF 参数硬编码在代码里（改迭代次数就无法读旧数据）、每次解密重算 KDF</td></tr>
+<tr><td>v2（目标）</td><td><code>base64( 0x02 ‖ nonce(12) ‖ ct ‖ tag(16) )</code>；salt/迭代/算法存 <code>setting</code>（<code>kdf.algo</code>/<code>kdf.iter</code>/<code>kdf.salt</code>）；GCM 的 AAD 绑定记录标识（如 <code>b"secret:&lt;id&gt;:password"</code>）</td><td>解锁一次派生、后续每条仅 AES（微秒级）；首字节即版本号，未来可加 v3；AAD 阻止"把 A 的密文搬到 B 行"的替换攻击</td></tr>
+</tbody>
+</table>
+
+<div class="box warn">
+  <h4>过渡做法（重要：不要一步跳到 v2）</h4>
+  <p>v2 需要重加密全部存量数据，属于高风险动作。先用<strong>一个改动把 90% 的性能问题解掉</strong>：给 <code>derive_key</code> 加一个按 <code>(salt, password_hash)</code> 缓存的 LRU，或直接在解锁时把 <code>(salt → key)</code> 缓存进会话对象。这样 v1 格式不改、代码只动一处，100 条列表从 3.6s 降到 ~40ms。等 M4 做安全硬化时再统一迁到 v2（迁移前快照 + 双读单写）。</p>
+  <p>这个"先缓存、后换格式"的顺序，是"低风险渐进"在本项目里最典型的一次应用。</p>
+</div>
+
+<h4>其余安全流程</h4>
+
+<table>
+<thead><tr><th style="width:18%">流程</th><th style="width:44%">设计</th><th style="width:38%">风险与回退</th></tr></thead>
+<tbody>
+<tr><td>懒解密</td><td>列表只取 <code>title/username/url</code>；点"复制"或"查看"时才解密该条；明文对象生命周期不超过一次事件回调</td><td>回退：无（纯收益）；若某处需要批量导出，走"导出到加密文件"而不是"全部解密到内存"</td></tr>
+<tr><td>剪贴板 5 秒清除</td><td>复制后启动一次 5s 定时器，到时把剪贴板置空<strong>仅在剪贴板内容仍等于所复制内容时</strong>（避免清掉用户后来复制的东西），并提示"已清除"</td><td>Windows 剪贴板可能被其他程序占用 → 失败重试 3 次（间隔 200ms），最终失败则提示"请手动清除"</td></tr>
+<tr><td>TOTP</td><td>存加密后的 Base32 密钥；展示时用 <code>pyotp.TOTP(...).now()</code> 生成 6 位码 + 30s 倒计时环；复制时与密码同策略</td><td>新增依赖 <code>pyotp</code>（纯 Python、无二进制，PyInstaller 友好）。回退：不引入依赖则手写 HMAC-SHA1（约 30 行），但需自带 Base32 解码，测试成本更高</td></tr>
+<tr><td>修改主密码</td><td>①校验旧密码 ②派生新 key ③在<strong>一个写事务</strong>内逐条重加密（解密用旧 key、加密用新 key）④写新 verifier 与 kdf 参数 ⑤提交。全程持有写锁，禁止并发写</td><td>高风险：中断会导致半新半旧。<strong>必须</strong>先做整库快照；失败即回滚 + 恢复快照；同时保留 <code>verifier_old</code> 一版以便诊断</td></tr>
+<tr><td>内存零化的边界</td><td>会话密钥存 <code>bytearray</code>，锁定时逐字节置 0。明文密码受限于 Python 的不可变 <code>str</code>，无法真正擦除——只能缩短生命周期</td><td>文档里必须写明这一限制，不要给出"内存绝对安全"的错误承诺。真要更强隔离只能上进程隔离，与项目定位不符</td></tr>
+<tr><td>暴力破解防护</td><td>本地应用无法阻止离线爆破（攻击者拿到 db 就能慢慢试）。可行手段：提高迭代次数（参数化，便于将来加）、首次设置时做弱密码检测、解锁失败指数退避（1s→2s→4s，仅防误触不防爆破）</td><td>诚实的威胁模型：<strong>防的是"别人拿走你的 db 文件"</strong>，不防键盘记录器、不防已控制本机的恶意程序</td></tr>
+</tbody>
+</table>
+
+<div class="box risk">
+  <h4>算法参数硬编码是最容易被忽略的定时炸弹</h4>
+  <p><code>PBKDF2_ITER = 200_000</code> 写死在代码里（<a href="file:///workspace/moneybook-gl1qher6/crypto.py#L27">crypto.py:27</a>）。未来若把迭代提到 60 万，<strong>旧数据立刻全部解不开</strong>——因为解密时用的新参数。所以 v2 格式里"KDF 参数入库"不是优化，是<strong>正确性要求</strong>。这也是为什么 v2 必须排在 v3 之前完成。</p>
+</div>
+<h3 id="s5-2">5.2 悬浮小窗：形态、拖放与吸附</h3>
+
+<h4>需求与现状的根本矛盾</h4>
+
+<p>需求 §七 要的是"常驻桌面、置顶、可拖动、记住位置、吸附屏幕边缘"。现状是一个挂在 <code>page.overlay</code> 上的 <code>Container</code>（<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L109-L129">filepanel.py:109-129</a>）：</p>
+
+<table>
+<thead><tr><th style="width:24%">需求</th><th style="width:34%">overlay 实现的实际行为</th><th style="width:42%">原因</th></tr></thead>
+<tbody>
+<tr><td>常驻桌面</td><td>主窗最小化即消失；主窗被遮住也被遮住</td><td>它是主窗控件树的一个节点，没有独立窗口句柄</td></tr>
+<tr><td>置顶</td><td>无法盖住其他程序</td><td>层级由主窗决定，<code>always_on_top</code> 是窗口属性，控件没有</td></tr>
+<tr><td>吸附屏幕边缘</td><td><code>_snap_edge()</code> 用的是<strong>应用窗口宽度</strong>（<code>page.window.width</code>），不是屏幕工作区</td><td>语义错误：用户把主窗拖到屏幕左侧时，小窗"右边缘"吸附的是主窗右边（<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L164-L176">filepanel.py:164-176</a>）</td></tr>
+<tr><td>记住位置</td><td><code>_save_pos()</code> 无调用方</td><td>没有拖动事件，就没有"拖完"这个时机</td></tr>
+<tr><td>可拖动</td><td>没有拖动实现</td><td>需要 <code>GestureDetector</code>/<code>WindowDragArea</code> 或原生窗口拖动</td></tr>
+</tbody>
+</table>
+
+<p>结论很直接：<strong>overlay 形态无法通过"修几个 bug"满足需求</strong>。这是本方案里唯一一处"必须做形态决策"的地方。</p>
+
+<h4>PanelHost 抽象与三种实现</h4>
+
+<pre><code># services/panel_service.py —— 页面/主程序只认这个接口
+class PanelHost(Protocol):
+    def show(self) -&gt; None: ...
+    def hide(self) -&gt; None: ...
+    def is_visible(self) -&gt; bool: ...
+    def get_pos(self) -&gt; tuple[int, int] | None: ...
+    def set_pos(self, x: int, y: int) -&gt; None: ...
+    def bind_drop(self, on_files: Callable[[list[str]], None]) -&gt; None: ...
+    def close(self) -&gt; None: ...</code></pre>
+
+<table>
+<thead><tr><th style="width:15%">实现</th><th style="width:26%">能否满足需求</th><th style="width:27%">代价</th><th style="width:32%">结论</th></tr></thead>
+<tbody>
+<tr><td>A · 应用内 overlay（现状）</td><td>常驻/置顶/屏幕吸附 ✗<br>记住位置(窗内) ✓</td><td>零成本、零版本风险</td><td>保留为<strong>兜底实现</strong>：当 B 在真机验证失败时一键切回，功能降级但不阻塞发布</td></tr>
+<tr><td>B · 第二个 OS 窗口（同进程）</td><td>常驻 ✓ 置顶 ✓ 屏幕吸附 ✓ 独立位置 ✓</td><td>依赖 Flet 多窗口能力（0.24.1 无，需升级到支持 <code>page.open(Window)</code> 的版本）；无边框 + 自定义拖动需验证 <code>WindowDragArea</code></td><td><strong>M3 首选</strong>：数据同进程共享，退出语义简单（关主窗即退出）</td></tr>
+<tr><td>C · 独立进程</td><td>全部 ✓</td><td>双份内存/启动时间、两个任务栏图标、需要跨进程状态同步（SQLite 或本地 socket）、退出与自启语义复杂</td><td>最后手段：仅当 B 的依赖升级被否决时启用</td></tr>
+</tbody>
+</table>
+
+<div class="box dec">
+  <div class="lbl">决策 D5</div>
+  <p><strong>用 <code>PanelHost</code> 接口隔离形态，M3 实施顺序为 B → A → C。</strong>先花半天做 B 的技术验证（最小例子：能否开出第二个置顶、无边框、可拖动的窗口，且与主窗共享同一 <code>AppContext</code>）；验证通过就按 B 落地，失败立即切 A 并把"桌面常驻置顶"标注为已知限制写进 README。</p>
+  <p>这样做的价值：<strong>形态是一等公民的可配置项</strong>（<code>settings.panel_host = "window" | "overlay"</code>），而不是散落在 291 行代码里的隐式假设。回退成本从"重写"降到"改一个字符串"。</p>
+</div>
+
+<h4>文件如何进入小窗：这是需求与技术的真实冲突</h4>
+
+<p>需求写"拖文件进小窗 → 暂存"。现状 <code>on_hover</code> 占位（<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L79-L85">filepanel.py:79-85</a>），<code>stage_files()</code> 没有任何调用方——也就是说<strong>暂存区永远是空的</strong>。原因是纯 Flet 不提供"接收资源管理器拖放"的 API（<code>DragTarget</code>/<code>Draggable</code> 是应用内控件之间的拖拽，不是 OS 级 OLE 拖放）。四条可能通路：</p>
+
+<table>
+<thead><tr><th style="width:16%">通路</th><th style="width:28%">技术做法</th><th style="width:28%">难度/风险</th><th style="width:28%">结论</th></tr></thead>
+<tbody>
+<tr><td>D1 Flet 原生拖放</td><td><code>DragTarget.on_accept</code></td><td>不支持外部文件，仅应用内</td><td><span class="tag p0">不可行</span></td></tr>
+<tr><td>D2 OLE <code>IDropTarget</code></td><td>pywin32 找到 Flet 窗口 HWND → <code>RegisterDragDrop</code> → 解析 <code>CF_HDROP</code></td><td>需 STA 线程 + 消息泵与 Flutter 事件循环共存；崩溃/卡死风险高；版本升级后 HWND 获取方式可能变</td><td>增强项，先做 spike 不排期</td></tr>
+<tr><td>D3 剪贴板导入</td><td>资源管理器中 Ctrl+C → 小窗按 Ctrl+V 或点"粘贴文件" → 读 <code>CF_HDROP</code>（ctypes 调 <code>OpenClipboard/GetClipboardData</code>）</td><td>低。约 80 行 ctypes，无第三方依赖，稳定</td><td><span class="tag ok">主路径</span>。恰好对应需求 §七"也可用系统快捷键"</td></tr>
+<tr><td>D4 选择文件/文件夹</td><td>Flet <code>FilePicker.pick_files(allow_multiple=True)</code> / <code>get_directory_path()</code></td><td>极低。替代现状的 tkinter（<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L191-L205">filepanel.py:191-205</a>），顺带去掉 tk 依赖与闪窗</td><td><span class="tag ok">兜底 + 必做</span></td></tr>
+</tbody>
+</table>
+
+<div class="box risk">
+  <h4>需要产品侧确认的一句话</h4>
+  <p><strong>"把文件从资源管理器直接拖进小窗"在纯 Flet 技术栈下无法保证实现。</strong>建议以"复制 → 粘贴（或点添加）"为主交互，并在小窗顶部写一句引导"在资源管理器里 Ctrl+C，回到这里 Ctrl+V"。若产品坚持要真拖放，则 D2 必须单独立项做技术验证，且要接受"升级 Flet 后可能失效"的维护成本。<em>这条要写进需求变更记录，而不是留到验收时才发现。</em></p>
+</div>
+
+<h4>吸附、位置与 DPI</h4>
+
+<p>位置相关的坑比想象中多，逐条给出处理方式：</p>
+
+<table>
+<thead><tr><th style="width:22%">坑</th><th style="width:40%">表现</th><th style="width:38%">处理</th></tr></thead>
+<tbody>
+<tr><td>屏幕坐标 vs 窗口坐标</td><td>现状用 <code>page.window.width</code> 算吸附 → 吸的是窗边不是屏边</td><td>改用 <code>platform_win/screen.py</code>：<code>SystemParametersInfo(SPI_GETWORKAREA)</code> 或 <code>MonitorFromPoint</code> + <code>GetMonitorInfo</code> 拿<strong>工作区</strong>（已排除任务栏）</td></tr>
+<tr><td>DPI 缩放</td><td>125%/150% 缩放下，记下的坐标重启后偏移几十像素；跨不同缩放的显示器更明显</td><td>持久化时同时存 <code>panel_monitor</code> 与 <code>panel_scale</code>；恢复时若当前缩放不同则按比例换算后再 clamp</td></tr>
+<tr><td>副屏被拔掉</td><td>保存的 x 在工作区外 → 小窗出现在看不见的地方（用户以为"打不开了"）</td><td>启动时 clamp 到最近显示器的工作区；若保存的显示器已不存在，回落到主屏右上角</td></tr>
+<tr><td>多显示器边缘</td><td>两个屏拼接处有"边界"，吸附逻辑要按光标所在显示器判断</td><td><code>MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)</code> 选定目标屏再算</td></tr>
+<tr><td>吸附动画</td><td>直接跳位显得生硬</td><td>用 Flet 的 <code>animate_position</code>（约 120ms）做过渡；不追求系统级磁吸手感</td></tr>
+</tbody>
+</table>
+
+<h4>复制/移动逻辑评审</h4>
+
+<p>这部分现有实现基本可用，但有三个需要修的点：</p>
+
+<ol class="tight">
+  <li><strong>失败被静默吞掉</strong>：<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L274-L284">filepanel.py:274-284</a> 的 <code>except Exception: pass</code> 让"权限不足/文件被占用/磁盘满"全部无声失败，用户看到"文件还在暂存区"却不知道为什么。改为逐条收集 <code>(src, 原因)</code>，操作结束后用一个结果面板列出成功/失败。</li>
+  <li><strong>移动后从暂存移除但失败的没移除</strong>：逻辑本身是对的（只在 move 模式移除），但配合上面的静默失败就变成"看起来搬走了、其实没搬"。修 1 之后自然正确。</li>
+  <li><strong>大批量会冻界面</strong>：<code>_apply()</code> 在主线程顺序复制 1000 个文件要几十秒。改为后台任务 + 进度条 + 可取消；文件冲突检查与复制之间用 <code>O_EXCL</code> 语义或"先占位再写"避免 TOCTOU（两个同名文件同时到达）。</li>
+</ol>
+
+<p>另外，需求 §七 想要"常用目标文件夹做成快捷按钮"，当前没有任何存储位置——需要一张新表（v4 迁移里的 <code>panel_target</code>：<code>id, path, label, sort, last_used_at</code>）。</p>
+
+<h3 id="s5-3">5.3 记账凭证图片</h3>
+
+<p>需求 §三 描述得很具体（复制到程序目录、库里只存相对路径、可看缩略图、删除记录时可选是否删图）。当前只有 <code>ATTACHMENTS_DIR</code> 的目录创建（<a href="file:///workspace/moneybook-gl1qher6/db.py#L42">db.py:42</a>），链路完全没接。</p>
+
+<pre><code># services/attachment_service.py —— 落盘规则
+attachments/
+└─ 2026/12/                      # 按年月分目录，避免单目录几万文件
+   └─ 3f2a1c9e8b7d4f10.jpg       # 内容哈希前 16 位 + 原扩展名（不用原文件名）
+
+入库：ledger.attachment = "2026/12/3f2a1c9e8b7d4f10.jpg"   # 相对 attachments/ 的路径，统一 "/" 分隔
+去重：同一图片记两次账 → 同一个文件，靠"引用计数"决定是否真删</code></pre>
+
+<table>
+<thead><tr><th style="width:20%">设计点</th><th style="width:42%">做法</th><th style="width:38%">理由 / 取舍</th></tr></thead>
+<tbody>
+<tr><td>文件名</td><td>内容 SHA-256 前 16 位 + 扩展名</td><td>天然去重；规避中文/空格/超长路径/非法字符；不泄露原文件名（原文件名常含"医院""报名"等隐私）</td></tr>
+<tr><td>目录结构</td><td><code>年/月/</code></td><td>单目录文件过多时资源管理器与备份都会变慢</td></tr>
+<tr><td>缩略图</td><td><strong>不生成缩略图文件</strong>，直接用 <code>ft.Image(width=48, height=48, fit=CONTAIN)</code> 加载原图</td><td><span class="tag p2">取舍</span>生成缩略图要引入 Pillow（+30MB 打包体积）；凭证图通常 &lt;2MB，直接缩放足够。若后期图片普遍很大再引入</td></tr>
+<tr><td>看大图</td><td>对话框内 <code>ft.Image</code> 等比显示；提供"用系统程序打开"</td><td>避免为看图再引依赖</td></tr>
+<tr><td>删除语义</td><td>删记录时弹三选：<strong>仅删记录（保图）/ 记录与图同删 / 取消</strong>；默认"仅删记录"</td><td>反向更危险：用户误删记录时图片跟着没了。保守默认 + 明确的第二选项</td></tr>
+<tr><td>孤儿清理</td><td>启动时统计"目录里有、库里无人引用"的文件，列入设置页"可清理项"，由用户确认</td><td>不自动删：备份还原、手动拷贝都可能造成合法的"暂时无引用"</td></tr>
+<tr><td>与 DB 的原子性</td><td>顺序固定为"<strong>先写文件 → 再写行</strong>"；删除时"先删行 → 再删文件"</td><td>文件系统没有事务。这个顺序保证任何中断都只产生"孤儿文件"（可清理），不会产生"指向空文件的记录"（不可修）</td></tr>
+<tr><td>备份</td><td>打包进 zip（见 3.7）</td><td>图片是本机唯一副本，不进备份等于没备份</td></tr>
+</tbody>
+</table>
+
+<h3 id="s5-4">5.4 开机自启与单实例</h3>
+
+<h4>现状评审：三处会实际失败</h4>
+
+<table>
+<thead><tr><th style="width:24%">问题</th><th style="width:40%">代码事实</th><th style="width:36%">后果</th></tr></thead>
+<tbody>
+<tr><td>打包后路径错误</td><td><code>_main_path()</code> 恒返回 <code>main.py</code>（<a href="file:///workspace/moneybook-gl1qher6/trayapi.py#L48-L51">trayapi.py:48-51</a>），<code>_python_exe()</code> 返回 <code>sys.executable</code>（打包后是 <code>MoneyBook.exe</code>）→ 生成的命令是 <code>MoneyBook.exe "…/main.py"</code></td><td>exe 把 <code>main.py</code> 当参数，可能忽略、可能报错；<strong>自启必然失效且无提示</strong></td></tr>
+<tr><td>多一层 <code>.url → .bat</code></td><td>先写 <code>MoneyBook.bat</code>，再写指向 bat 的 <code>.url</code>（<a href="file:///workspace/moneybook-gl1qher6/trayapi.py#L70-L83">trayapi.py:70-83</a>）</td><td>多一个可失效环节：<code>file:///</code> 打开行为依赖 Shell 默认关联；<code>.bat</code> 会闪黑色控制台窗口；杀软对"启动目录里的 bat"更敏感</td></tr>
+<tr><td>失败无感知</td><td><code>except Exception: return False</code>（<a href="file:///workspace/moneybook-gl1qher6/trayapi.py#L84-L85">trayapi.py:84-85</a>）</td><td>用户勾了"开机自启"，实际没写成功，界面没有任何反馈——下次开机才发现</td></tr>
+<tr><td>无自检</td><td><code>is_autostart_enabled()</code> 只判断文件存在（<a href="file:///workspace/moneybook-gl1qher6/trayapi.py#L105-L110">trayapi.py:105-110</a>）</td><td>文件在但指向旧路径（用户移动了程序目录）→ 仍报告"已开启"</td></tr>
+<tr><td>无单实例</td><td>全仓库没有互斥量/锁文件</td><td>自启 + 用户手动双击 = 两个实例同写一库；附件复制互相覆盖</td></tr>
+</tbody>
+</table>
+
+<h4>四种方案对比</h4>
+
+<table>
+<thead><tr><th style="width:20%">方案</th><th style="width:22%">优点</th><th style="width:28%">缺点</th><th style="width:30%">结论</th></tr></thead>
+<tbody>
+<tr><td>启动文件夹放 <code>.bat</code>（现状变体）</td><td>实现最简单、可读可删</td><td>闪控制台；需处理 python vs exe；杀软更敏感</td><td>降级备选（调试期可用）</td></tr>
+<tr><td>启动文件夹放 <code>.lnk</code></td><td>正规、可带图标与工作目录、无黑框</td><td>需 COM <code>IShellLink</code>（pywin32 或 ctypes 手写 COM），代码量明显多于注册表</td><td>可接受，但不是最优</td></tr>
+<tr><td><code>HKCU\Software\Microsoft\Windows\CurrentVersion\Run</code></td><td><strong>零依赖</strong>（<code>winreg</code> 标准库）、无黑框、可读可删、卸载时清理方便</td><td>写注册表；部分安全软件会提示（用户可见，属正常）</td><td><span class="tag ok">推荐</span></td></tr>
+<tr><td>任务计划程序</td><td>可延迟启动、可提权、可"登录后运行"</td><td>需 <code>schtasks</code> 或 COM，失败模式多；对单机小工具严重过度</td><td>否决</td></tr>
+</tbody>
+</table>
+
+<div class="box dec">
+  <div class="lbl">决策 D6</div>
+  <p><strong>发布态用注册表 <code>Run</code>；开发态默认不写任何启动项。</strong></p>
+  <ul class="tight">
+    <li>值名固定为 <code>MoneyBook</code>，数据为<strong>带引号的完整 exe 路径</strong>（路径含空格/中文必须加引号，否则只启动到第一个空格前）。</li>
+    <li>开启时<strong>立即回读校验</strong>：读回的值必须与预期完全一致，否则回滚并提示具体原因（权限/杀软拦截）。</li>
+    <li>启动时自检：<code>setting.autostart=1</code> 但注册表值缺失或路径不符 → 自动修复并弹一次非阻断提示。</li>
+    <li>开发态（<code>not getattr(sys, "frozen", False)</code>）只允许"模拟"，写入 <code>MoneyBook-dev</code> 值名或直接禁用 —— 避免污染开发者的真实启动项。</li>
+  </ul>
+</div>
+
+<pre><code># platform_win/autostart.py
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+VALUE_NAME = "MoneyBook"
+
+def command_line() -&gt; str:
+    if getattr(sys, "frozen", False):          # 打包后是 exe，不要再传 main.py
+        return f'"{sys.executable}"'
+    pyw = Path(sys.executable).with_name("pythonw.exe")
+    exe = pyw if pyw.exists() else Path(sys.executable)   # pythonw 避免黑框
+    return f'"{exe}" "{Path(__file__).parents[1] / "main.py"}"'
+
+def enable() -&gt; tuple[bool, str]:
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        winreg.SetValueEx(k, VALUE_NAME, 0, winreg.REG_SZ, command_line())
+    return verify()                            # 写完立刻回读，不信"没抛异常就是成功"
+</code></pre>
+
+<h4>单实例</h4>
+
+<pre><code># platform_win/mutex.py —— 命名互斥量（每用户会话唯一）
+ERROR_ALREADY_EXISTS = 183
+h = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\MoneyBook.SingleInstance")
+if ctypes.windll.kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+    # 已有实例：把它的主窗拉到前台（FindWindow + SetForegroundWindow）后退出
+</code></pre>
+
+<p>用 <code>Local\</code> 前缀而不是 <code>Global\</code>：后者在多用户/远程桌面场景会互相阻塞，而本应用是单用户工具。</p>
+<h2 id="s6"><span class="num">6</span>Windows 打包、自启与发布</h2>
+
+<h3 id="s6-1">6.1 现有打包命令逐项评审</h3>
+
+<p>README 与需求文档给的命令是：<code>pyinstaller -F -w -n MoneyBook main.py --add-data "pages;pages"</code>。逐项看：</p>
+
+<table>
+<thead><tr><th style="width:18%">参数</th><th style="width:40%">问题</th><th style="width:42%">建议</th></tr></thead>
+<tbody>
+<tr><td><code>--add-data "pages;pages"</code></td><td><strong>这条是错的</strong>。<code>pages</code> 与 <code>utils</code> 是 Python <em>包</em>，被 <code>main.py</code> 静态 import，PyInstaller 的依赖分析会自动收集并编译进 PYZ。<code>--add-data</code> 把这些 <code>.py</code> 源码再拷一份到 <code>_MEIPASS/pages</code>，<strong>既不会被加载</strong>（<code>sys.path</code> 里已有 PYZ 版本），又泄露源码、增大体积。同时它漏了 <code>utils</code> —— 这反过来证明这条参数是"照着感觉写的"。</td><td>删除。只保留真正需要的资源文件（图标、i18n 外部表等，如果将来改成外置 JSON）</td></tr>
+<tr><td><code>-F</code>（onefile）</td><td>每次启动把全部内容解压到 <code>%TEMP%\_MEIxxxxx</code>，启动慢（Flet 场景含 14MB 客户端，冷启动可能 3-8s）；杀软启发式对"自解压单文件"更敏感；<code>__file__</code> 指向临时目录，导致数据路径问题（见 6.2）</td><td>发布用 <strong><code>--onedir</code></strong>；<code>--onefile</code> 只做"便携版"另发一份</td></tr>
+<tr><td><code>-w</code>（windowed）</td><td>正确方向（不要黑框），但会导致 <code>sys.stdout/sys.stderr</code> 为 <code>None</code>，任何 <code>print()</code> 或库内部的日志写入会抛 <code>AttributeError</code>；崩溃时用户完全看不到原因</td><td>保留 <code>-w</code>，但入口<strong>必须</strong>初始化文件日志（<code>%APPDATA%\MoneyBook\logs\app.log</code>）并捕获顶层异常写日志 + 弹窗</td></tr>
+<tr><td><code>-n MoneyBook</code></td><td>会生成 <code>MoneyBook.spec</code>（已在 <code>.gitignore</code>）</td><td>把 spec 纳入版本管理更利于复现构建；<code>.gitignore</code> 里的 <code>*.spec</code> 应放开</td></tr>
+<tr><td>缺 icon / version</td><td>exe 无图标、属性里无版本号与公司名 → 显得可疑，也影响 SmartScreen 观感</td><td>加 <code>.ico</code> 与 <code>--version-file</code>（含 <code>FileVersion</code>/<code>ProductName</code>）</td></tr>
+<tr><td>缺 flet 相关收集项</td><td>flet 桌面端依赖本地 <code>fletd</code> 进程与 Flutter 客户端二进制（0.24.1 的 wheel 里有 <code>flet/bin/*.tar.gz</code>、<code>flet/__pyinstaller/hook-flet.py</code> 与 <code>rthooks/pyi_rth_localhost_fletd.py</code>）。hook 会自动收集，但 <code>uvicorn</code>/<code>fastapi</code> 有大量动态 import</td><td>显式加 <code>--collect-submodules uvicorn</code>、<code>--collect-submodules fastapi</code>；首次打包后<strong>必须在无 Python 的干净系统验证</strong>（见 6.6）</td></tr>
+</tbody>
+</table>
+
+<h3 id="s6-2">6.2 数据目录：这是发布路径上的头号阻断</h3>
+
+<p><code>db.py</code> 用 <code>os.path.dirname(os.path.abspath(__file__))</code> 决定 <code>moneybook.db</code> 与 <code>moneybook_attachments/</code> 的位置。三种运行形态下 <code>__file__</code> 分别指向：</p>
+
+<table>
+<thead><tr><th style="width:22%">形态</th><th style="width:34%"><code>__file__</code> 指向</th><th style="width:44%">写库结果</th></tr></thead>
+<tbody>
+<tr><td><code>python main.py</code></td><td>仓库根目录</td><td>正常（开发态）</td></tr>
+<tr><td>onedir exe</td><td><code>dist/MoneyBook/</code> 内的 <code>_internal</code> 或脚本目录</td><td>便携可用；装进 <code>Program Files</code> 则<strong>无写权限</strong>（UAC 虚拟化会把它重定向到 VirtualStore，用户以为数据在别处）</td></tr>
+<tr><td>onefile exe</td><td><code>%TEMP%\_MEIxxxxx</code></td><td><strong>必定失败或数据下次启动即消失</strong>（临时目录被清理）</td></tr>
+</tbody>
+</table>
+
+<div class="box dec">
+  <div class="lbl">决策 D7</div>
+  <p><strong>数据根目录统一由 <code>platform_win/paths.py</code> 决定，默认 <code>%APPDATA%\MoneyBook\</code>；支持"便携模式"通过 exe 同级的 <code>portable.flag</code> 覆盖。</strong></p>
+  <pre style="margin:10px 0 0"><code>%APPDATA%\MoneyBook\
+├─ moneybook.db
+├─ attachments\2026\12\…
+├─ backups\moneybook-backup-20261227-1030.zip
+├─ logs\app.log（滚动，单文件 2MB × 3）
+└─ portable.flag 不存在 → 用 AppData</code></pre>
+</div>
+
+<p><strong>老用户数据迁移（不能省）</strong>：从"程序目录"切到 <code>%APPDATA%</code> 会让老用户觉得"数据没了"。首次启动逻辑：</p>
+
+<ol class="tight">
+  <li><code>%APPDATA%\MoneyBook\moneybook.db</code> 存在 → 直接用。</li>
+  <li>不存在，但 exe 同级目录有 <code>moneybook.db</code> → <strong>复制</strong>（不是移动）到 AppData，附带 <code>attachments/</code>，然后提示"已把数据迁移到 <code>%APPDATA%\MoneyBook</code>，原文件保留在原地可自行删除"。</li>
+  <li>都没有 → 新建。</li>
+</ol>
+
+<p>为什么是复制而不是移动：复制失败（磁盘满/权限）时原数据仍在，用户不会两头空。</p>
+
+<h3 id="s6-3">6.3 0.24.1 的打包链路</h3>
+
+<p>0.24.1 的桌面运行模型是：Python 进程起一个本地 <code>fletd</code>（FastAPI/uvicorn），再把 wheel 里的 Flutter 客户端解出来连到 <code>localhost</code>。这带来两个必须在发布前验证的现实问题：</p>
+
+<ol class="tight">
+  <li><strong>体积</strong>：Flutter 客户端约 14MB 压缩、解压后更大；加上 Python 运行时、cryptography、uvicorn，<code>--onedir</code> 产物体积预计 60–100MB 量级。要不要接受取决于发布渠道（U 盘/网盘分享 vs 安装包）。</li>
+  <li><strong>防火墙提示</strong>：应用会在 <code>localhost</code> 建监听端口。学生机器上首次运行可能弹"Windows 安全中心允许此应用访问网络"。这与"数据不联网"的产品承诺不冲突（不出本机），但<strong>会被用户误解为"这软件要联网"</strong>，必须在 README 与首启提示里解释清楚；同时验证是否可绑定纯回环地址以减少弹窗。</li>
+</ol>
+
+<pre><code># 建议的构建命令（onedir，资源与隐藏依赖显式声明）
+pyinstaller --noconfirm --clean ^
+  --onedir --windowed ^
+  --name MoneyBook ^
+  --icon assets\moneybook.ico ^
+  --version-file build\version_info.txt ^
+  --collect-submodules uvicorn ^
+  --collect-submodules fastapi ^
+  --exclude-module tkinter ^
+  main.py</code></pre>
+
+<p>注意最后一行 <code>--exclude-module tkinter</code>：现状 <code>filepanel.py</code> 用 tkinter 选目录（<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L191-L205">filepanel.py:191-205</a>），改用 Flet <code>FilePicker</code>（决策见 5.2 的 D4）之后就可以彻底排除 tkinter，省体积、去掉闪窗、去掉"flet 窗口 + tk 窗口"混用的隐患。</p>
+
+<p><strong>打包不能靠"能启动"验收</strong>：开发机上一定有 Python、有 pip 缓存、有 VC 运行库，很多缺失会在开发机上被"碰巧满足"。必须在一台<strong>只装了 Windows、没装 Python</strong> 的虚拟机里跑。</p>
+
+<h3 id="s6-4">6.4 onedir 与 onefile 取舍</h3>
+
+<table>
+<thead><tr><th style="width:18%">维度</th><th style="width:41%">onedir（建议）</th><th style="width:41%">onefile</th></tr></thead>
+<tbody>
+<tr><td>冷启动</td><td>快（无解压）</td><td>慢，且随体积线性增长</td></tr>
+<tr><td>杀软误报</td><td>较低</td><td>较高（自解压行为特征明显）</td></tr>
+<tr><td>分发形态</td><td>一个文件夹（可 zip）</td><td>单文件（用户心理上更"干净"）</td></tr>
+<tr><td><code>__file__</code> 语义</td><td>固定目录，便于定位资源</td><td><code>_MEIPASS</code> 临时目录，易踩坑</td></tr>
+<tr><td>增量更新</td><td>可只替换 exe 与少量 dll</td><td>整包替换</td></tr>
+<tr><td>结论</td><td><strong>主发布形态</strong></td><td>便携版另发；<em>且必须已修好 6.2 的路径问题</em>，否则便携版的库会写进临时目录</td></tr>
+</tbody>
+</table>
+
+<h3 id="s6-5">6.5 其他发布要素</h3>
+
+<table>
+<thead><tr><th style="width:20%">要素</th><th style="width:44%">做法</th><th style="width:36%">为什么值得做</th></tr></thead>
+<tbody>
+<tr><td>版本号</td><td><code>version_info.txt</code> 里 <code>FileVersion</code> 与 <code>schema_version</code> 独立演进；关于页同时展示两者</td><td>排障时"你装的是哪个版本、库是哪个版本"决定了一半的诊断路径</td></tr>
+<tr><td>日志</td><td><code>logging</code> + <code>RotatingFileHandler</code>（2MB × 3）；异常栈、迁移步骤、自启写入结果都记；<strong>密码相关一律不记</strong></td><td><code>-w</code> 模式下没有控制台，没日志等于不可排障</td></tr>
+<tr><td>顶层异常</td><td><code>main</code> 外包 <code>try/except</code>，写日志 + 弹"已记录错误，日志在 …"</td><td>学生用户不会去读 traceback，但会把日志文件发给你</td></tr>
+<tr><td>UPX</td><td><strong>关闭</strong>（<code>--noupx</code>）</td><td>压缩后更容易被判为可疑；体积收益不值得</td></tr>
+<tr><td>代码签名</td><td>个人项目通常跳过，但要在 README 说明"首次运行 SmartScreen 提示 → 更多信息 → 仍要运行"</td><td>否则用户以为中了病毒</td></tr>
+<tr><td>卸载</td><td>不提供安装器时，说明"删除文件夹即卸载；<code>%APPDATA%\MoneyBook</code> 是否删除由你决定"；同时清理注册表启动项</td><td>自启项残留是最常见的"卸载残留"投诉</td></tr>
+</tbody>
+</table>
+
+<h3 id="s6-6">6.6 发布检查单</h3>
+
+<table>
+<thead><tr><th style="width:6%">#</th><th style="width:52%">检查项</th><th style="width:42%">通过标准</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>干净 Win10 21H2 x64（无 Python）上解压运行</td><td>冷启动 ≤ 5s，主窗出现，无缺失 DLL 弹窗</td></tr>
+<tr><td>2</td><td>干净 Win11 23H2 x64 同上</td><td>同上；重点看 DPI 125%/150% 下布局不糊不裁</td></tr>
+<tr><td>3</td><td>首启建库位置</td><td><code>%APPDATA%\MoneyBook\moneybook.db</code> 存在；程序目录无新文件</td></tr>
+<tr><td>4</td><td>老库迁移</td><td>把旧 <code>moneybook.db</code> 放到 exe 同级 → 启动后数据出现在 AppData、条数一致、原文件仍在</td></tr>
+<tr><td>5</td><td>四模块冒烟</td><td>每模块完成"新增 → 查看 → 修改 → 删除"一轮</td></tr>
+<tr><td>6</td><td>密码本</td><td>设主密码 → 重启 → 解锁 → 复制 5s 后剪贴板被清 → 静置 5min 自动锁</td></tr>
+<tr><td>7</td><td>自启</td><td>开启 → 注册表值回读一致 → 重启系统 → 60s 内自动出现 → 关闭后不再出现</td></tr>
+<tr><td>8</td><td>单实例</td><td>双击两次只有一个窗口；第二次双击把已有窗口拉到前台</td></tr>
+<tr><td>9</td><td>小窗</td><td>显示/隐藏、拖动、吸附、重启后位置一致（误差 ≤ 2px）</td></tr>
+<tr><td>10</td><td>备份还原</td><td>备份 zip → 删库 → 还原 → 记账与附件均恢复；损坏的 zip 被拒绝且不破坏现库</td></tr>
+<tr><td>11</td><td>卸载</td><td>删目录 + 删 <code>%APPDATA%</code> 后系统无残留（尤其注册表启动项）</td></tr>
+</tbody>
+</table>
+
+<h2 id="s7"><span class="num">7</span>高风险改动与回退方案</h2>
+
+<p>"高风险"的判定标准：<strong>失败会伤到用户已有数据，或让应用打不开</strong>。功能没做完不是高风险，数据坏了才是。据此列出 6 项，每项都配"回退开关 + 数据兜底 + 验证手段"。</p>
+
+<table>
+<thead><tr><th style="width:12%">改动</th><th style="width:22%">风险</th><th style="width:32%">缓解措施</th><th style="width:34%">回退方案</th></tr></thead>
+<tbody>
+<tr><td><strong>R1</strong> schema 迁移</td><td>表重建时数据错位/丢失；迁移到一半崩溃；旧版打不开新库</td><td>迁移前用 backup API 快照；单版本单事务；<code>integrity_check</code> + <code>foreign_key_check</code> + 行数比对；迁移日志留档</td><td>事务级 <code>ROLLBACK</code> → 版本级恢复 <code>.bak.v{n}</code> → 发布级回退到旧版 exe（旧版会拒绝打开新库并提示恢复备份，<strong>不自动降级</strong>）</td></tr>
+<tr><td><strong>R2</strong> 金额 <code>REAL → INTEGER</code></td><td>舍入误差导致对账不平；报表口径变化</td><td>迁移后自动跑一次"逐条 <code>ROUND(old*100)==new</code>"校验，不平即失败回滚；保留 <code>amount</code> 影子列一个版本周期</td><td>影子列仍在 → 可原样回读；失败时快照回滚；上线首个版本附"金额自检"报告写入日志</td></tr>
+<tr><td><strong>R3</strong> 加密格式 v1→v2</td><td>改主密码/换格式中断 → 半新半旧 → <strong>全部密码永久打不开</strong></td><td>先做"双读单写"：能读 v1 与 v2，只写 v2；全量迁移在一次写事务内完成并持有写锁；迁移前整库快照；迁移后逐条验证可解密</td><td>开关 <code>security.cipher = v1|v2</code>；v2 未通过验证前不删 v1 密文（保留 <code>password_v1</code> 影子列）；最坏情况恢复快照 + 切回 v1</td></tr>
+<tr><td><strong>R4</strong> 自动锁定接线</td><td>误锁打断用户操作（复制到一半被清空）；或反过来永不锁定</td><td>只锁"密码本页可见"的会话；定时 tick 而非多个 Timer；锁定时只清密钥不清数据；剪贴板清理前校验内容未变</td><td>设置项 <code>security.auto_lock = 0</code> 即恢复"进页面才要求解锁"的旧行为；<code>auto_lock_sec</code> 可调至"永不"</td></tr>
+<tr><td><strong>R5</strong> 小窗形态切换</td><td>第二窗口在某些显卡/缩放下黑屏；升级 Flet 引发其他页面回归</td><td>PanelHost 抽象；先用最小例子验证；只在 <code>settings.panel_host</code> 里切</td><td><code>panel_host = "overlay"</code> 一键回退（功能降级为应用内浮层，已知限制写文档）</td></tr>
+<tr><td><strong>R6</strong> 数据目录迁移到 %APPDATA%</td><td>迁移失败或迁移后"看起来丢数据"</td><td>复制而非移动；迁移后逐表比对条数；失败则继续使用旧路径并提示</td><td><code>portable.flag</code> 强制旧行为；或设置项 <code>paths.root</code> 指定目录</td></tr>
+</tbody>
+</table>
+
+<h3>7.1 回退开关清单（集中管理，便于"一键降级"）</h3>
+
+<table>
+<thead><tr><th style="width:32%">setting key</th><th style="width:18%">默认</th><th style="width:50%">作用</th></tr></thead>
+<tbody>
+<tr><td><code>security.cipher</code></td><td><code>v2</code></td><td>密文格式；<code>v1</code> 时按旧格式读写（仅作应急）</td></tr>
+<tr><td><code>security.auto_lock</code></td><td><code>1</code></td><td>自动锁定总开关</td></tr>
+<tr><td><code>security.auto_lock_sec</code></td><td><code>300</code></td><td>闲置阈值；<code>0</code>=永不</td></tr>
+<tr><td><code>security.clipboard_clear</code></td><td><code>1</code></td><td>复制后自动清剪贴板</td></tr>
+<tr><td><code>panel_host</code></td><td><code>window</code></td><td><code>window</code> / <code>overlay</code> / <code>process</code></td></tr>
+<tr><td><code>paths.root</code></td><td>空（自动）</td><td>手动指定数据根目录，排障用</td></tr>
+<tr><td><code>db.wal</code></td><td><code>1</code></td><td>WAL 开关；检测到同步盘时自动置 0</td></tr>
+<tr><td><code>ui.legacy_page_api</code></td><td><code>0</code></td><td>强制走 <code>build(page)</code> 旧契约（页面迁移期的保险）</td></tr>
+</tbody>
+</table>
+
+<p>这些开关的共同点：<strong>每一个都对应一处"我们已经知道可能出问题"的地方</strong>。它们的价值不在平时，而在"发版后某个用户机器上出问题，能让他自己（或远程指导）先恢复可用，再谈修 bug"。</p>
+
+<h3>7.2 灰度与观察</h3>
+
+<ol class="tight">
+  <li>每个里程碑先在<strong>自己的真实数据</strong>上跑（"吃自己的狗粮"），特别是 M1 迁移与 M4 加密——这两块只有真实数据量才能暴露问题。</li>
+  <li>发版前跑一次"破坏性测试"：手工 <code>UPDATE</code> 一条金额为负数、插入一条 <code>type='xxx'</code>、把某个附件文件删掉，确认应用不崩、报错可读。</li>
+  <li>发布后第一周收集日志中的 <code>ERROR</code> 级别记录；迁移相关日志保留 30 天。</li>
+</ol>
+<h2 id="s8"><span class="num">8</span>基线修正项</h2>
+
+<p>下面这些是"文档说 A、代码做 B"或"文件存在但链路是断的"。它们不影响架构选型，但会让新人（以及三个月后的自己）做出错误判断，必须在 M0 一并清掉。</p>
+
+<h3>8.1 文档与实现不一致</h3>
+
+<table>
+<thead><tr><th style="width:6%">#</th><th style="width:20%">位置</th><th style="width:32%">文档说法</th><th style="width:42%">代码事实 / 修正</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><a href="file:///workspace/moneybook-gl1qher6/README.md#L124">README:124</a></td><td><code>moneybook.db</code>「SQLite，<strong>WAL 模式</strong>」</td><td>代码从未设置 <code>PRAGMA journal_mode</code>（<a href="file:///workspace/moneybook-gl1qher6/db.py#L32-L37">db.py:32-37</a>）；<code>backup_to()</code> 里那句 <code>wal_checkpoint</code> 因为 <code>-wal</code> 不存在而永不执行。<strong>修正：按 3.6 真开 WAL，并同步改备份实现</strong>，而不是删掉文档里那句话</td></tr>
+<tr><td>2</td><td><a href="file:///workspace/moneybook-gl1qher6/README.md#L142">README:142</a></td><td><code>bookmark</code> 字段为「id, title, url, <strong>note</strong>, created_at」</td><td>实际是 <code>description / icon / tags</code>（<a href="file:///workspace/moneybook-gl1qher6/db.py#L122-L132">db.py:122-132</a>）。<strong>修正 README</strong>（表结构已被代码与数据依赖，改代码代价更大）</td></tr>
+<tr><td>3</td><td><a href="file:///workspace/moneybook-gl1qher6/README.md#L143">README:143</a></td><td><code>secret</code> 字段为「id, <strong>name</strong>, username, …」</td><td>实际列名是 <code>title</code>。<strong>修正 README</strong></td></tr>
+<tr><td>4</td><td><a href="file:///workspace/moneybook-gl1qher6/README.md#L137">README:137</a></td><td><code>ledger_category</code>「分类名、所属类型、<strong>排序</strong>」</td><td>没有排序列，只有 <code>is_default</code>，排序靠 <code>ORDER BY id</code>。<strong>二选一</strong>：加 <code>sort INTEGER</code>（v2）或改文档</td></tr>
+<tr><td>5</td><td><a href="file:///workspace/moneybook-gl1qher6/README.md#L61">README:61</a></td><td>「打包后的 <code>MoneyBook.exe</code> 与 <code>moneybook.db</code> 放在同一目录即可双击运行」</td><td>与 6.2 结论直接冲突（程序目录未必可写、onefile 下写临时目录）。<strong>按决策 D7 改写为 <code>%APPDATA%\MoneyBook</code></strong></td></tr>
+<tr><td>6</td><td><a href="file:///workspace/moneybook-gl1qher6/README.md#L85">README:85</a></td><td>「闲置 5 分钟自动锁定（<code>secrets.py</code> 中的 <code>AUTO_LOCK_SEC</code>）」</td><td>常量存在，功能不存在。<strong>属文档过度承诺</strong>，M0 先改成"待实现"，M2 落地后改回</td></tr>
+<tr><td>7</td><td><a href="file:///workspace/moneybook-gl1qher6/settings.py#L13-L14">settings.py:13-14</a></td><td>注释列出的 <code>totp_enabled</code>、<code>last_unlock</code></td><td><code>DEFAULTS</code> 中没有这两项。<strong>要么加进 DEFAULTS，要么从注释删掉</strong></td></tr>
+<tr><td>8</td><td><a href="file:///workspace/moneybook-gl1qher6/需求文档.md#L209-L211">需求文档:209-211</a></td><td><code>pyinstaller -w -n MoneyBook main.py</code></td><td>与 README 的 <code>-F -w … --add-data</code> 不一致。<strong>统一到 §6.3 的命令</strong>，并说明为何删掉 <code>--add-data</code></td></tr>
+</tbody>
+</table>
+
+<h3>8.2 「文件在、链路断」清单</h3>
+
+<table>
+<thead><tr><th style="width:24%">对象</th><th style="width:36%">现状</th><th style="width:40%">处理</th></tr></thead>
+<tbody>
+<tr><td><code>utils/i18n.py</code></td><td>141 行文案表，<code>t()</code> 零调用；页面文案全硬编码中文</td><td>M2 接入；<code>NAV_ITEMS</code> 改用 <code>title_key</code>；启动时断言 zh/en 键集合一致</td></tr>
+<tr><td><code>utils/export.py</code></td><td>无任何调用；导出列缺 <code>tags/attachment</code></td><td>M2 接三个模块的导出按钮；补齐列；加"导出当前筛选结果"选项</td></tr>
+<tr><td><code>trayapi.py</code></td><td><code>main.py:14</code> import 后无调用；无开关 UI</td><td>M3 重写为 <code>platform_win/autostart.py</code>（决策 D6），设置页加开关 + 状态回显</td></tr>
+<tr><td><code>db.py</code> 中 10 个无调用函数</td><td><code>add_loan / list_loans / mark_returned / list_inventory_log / add_category / delete_category / set_budget / category_breakdown / update_bookmark / update_secret</code></td><td>不是删掉，而是<strong>当作待接线的功能债清单</strong>，M2 逐条接上 UI；接线前在函数 docstring 标注"未接线"</td></tr>
+<tr><td><code>filepanel._snap_edge / _save_pos / stage_files</code></td><td>定义齐全但无调用</td><td>M3 随 PanelHost 重写一起接线（见 5.2）</td></tr>
+<tr><td><code>db.ATTACHMENTS_DIR</code></td><td>只 <code>makedirs</code>，无读写</td><td>M2 由 <code>attachment_service</code> 接管（见 5.3）</td></tr>
+<tr><td><code>secret.totp</code> 列</td><td>建表有列，全链路无实现</td><td>M2 实现 TOTP（依赖 <code>pyotp</code>）</td></tr>
+<tr><td><code>settings.theme()/language()/autostart()</code></td><td>setter 齐全，无 UI 入口</td><td>M2 增加"设置"页（或侧栏底部弹出面板）</td></tr>
+</tbody>
+</table>
+
+<h3>8.3 仓库卫生</h3>
+
+<table>
+<thead><tr><th style="width:26%">项</th><th style="width:34%">现状</th><th style="width:40%">修正</th></tr></thead>
+<tbody>
+<tr><td>附件目录未忽略</td><td><code>.gitignore</code> 忽略 <code>*.db</code> 系列，但<strong>没有</strong> <code>moneybook_attachments/</code>；一次 <code>git add .</code> 就会把用户凭证图片（很可能含隐私）推进仓库</td><td>加入 <code>moneybook_attachments/</code>（或改名 <code>attachments/</code> 后忽略）</td></tr>
+<tr><td>构建可复现</td><td>无 lock 文件；<code>requirements.txt</code> 无上界</td><td>用精确 pin（§4.3）；<code>.spec</code> 从 <code>.gitignore</code> 放开并纳入版本管理</td></tr>
+<tr><td>无测试</td><td>仓库零测试</td><td>M1 起至少覆盖：<code>schema</code> 迁移（含旧库样本）、<code>crypto</code> 往返与篡改检测、<code>attachment</code> 落盘与去重、<code>backup</code> 往返。其余靠手工冒烟单</td></tr>
+<tr><td>无 CI</td><td>—</td><td>GitHub Actions 上跑 <code>ruff</code>/<code>pytest</code>/<code>tools/check_layers.py</code>；Windows job 只做语法与 import 检查（真机验收仍在本地）</td></tr>
+<tr><td>本地数据污染</td><td>运行期生成 <code>moneybook.db</code>、<code>attachments/</code>、<code>build/</code>、<code>dist/</code></td><td>已在 <code>.gitignore</code> 覆盖大部分；提交前用 <code>git status --ignored</code> 复核一次</td></tr>
+</tbody>
+</table>
+
+<h2 id="s9"><span class="num">9</span>分阶段落地顺序</h2>
+
+<p>排序原则：<strong>先"能跑"，再"不会丢数据"，再"功能齐全"，最后"能装到别人电脑上"</strong>。每个阶段都有独立的完成定义，任何阶段结束都处于"可交付"状态——这样即使中途停顿，仓库也不是半成品。</p>
+
+<table>
+<thead><tr><th style="width:8%">里程碑</th><th style="width:24%">范围</th><th style="width:38%">完成定义（可验证）</th><th style="width:30%">刻意的"不做什么"</th></tr></thead>
+<tbody>
+<tr><td><strong>M0</strong><br>能跑起来</td><td>修 B-01（<code>month_summary</code> 解包）、B-03（精确 pin 依赖）、新建 <code>ui/kit.py</code> 收敛触点、修 README 的 8 处不一致、补 <code>.gitignore</code></td><td>① 干净 venv <code>pip install -r requirements.txt</code> 后 <code>python main.py</code> 无异常；② 五页可切换、仪表盘显示金额；③ <code>python -W error::DeprecationWarning main.py</code> 零警告；④ <code>git status --ignored</code> 无附件泄露</td><td>不动数据层、不拆包、不加功能。目标是"让基线可信"</td></tr>
+<tr><td><strong>M1</strong><br>数据地基</td><td>拆 <code>data/conn.py</code> + <code>data/schema.py</code>；实现迁移框架与 v2；路径改 <code>%APPDATA%</code>；WAL + <code>busy_timeout</code> + <code>tx()</code>；备份改在线 API + zip + 校验</td><td>① 用当前 <code>init_db()</code> 造一个含 200 行数据的"旧库"，升级后 <code>user_version=2</code> 且逐条数据一致、金额零误差；② 故意中断迁移 → 从快照恢复且库可用；③ 把一个 <code>.db</code> 重命名为 <code>moneybook.db</code> 冒充 → 被识别并拒绝；④ 备份 zip → 删库 → 还原 → 记账与附件条数一致</td><td>不动 UI 逻辑；<code>db.py</code> 保留为门面，页面一行不改</td></tr>
+<tr><td><strong>M2</strong><br>功能闭环</td><td>按需求矩阵补 13 个 ❌ 与 10 个 🟡：记账（标签/凭证/分类管理/预算/导出）、库存（借还/流水/搜索）、收藏（抓标题降级方案/标签筛选）、密码本（懒解密/自动锁/5s 剪贴板/TOTP/生成器）、设置页（主题/语言/自启/小窗）、i18n 接入</td><td>① 需求矩阵 28 项全部 ✅；② 每模块"增删改查 + 导出"往返无错；③ CSV 用 Excel 打开无乱码；④ 密码本 100 条解锁 &lt; 1s、复制响应 &lt; 100ms</td><td>不做小窗形态改造；不做加密格式 v2（只做 key 缓存）</td></tr>
+<tr><td><strong>M3</strong><br>小窗与自启</td><td>PanelHost 三实现；剪贴板/FilePicker 导入；吸附（工作区 + DPI + 多屏）；位置持久化；复制/移动的结果反馈；注册表自启 + 单实例</td><td>① Win10/Win11 真机 125% DPI 双屏下位置记忆误差 ≤ 2px；② 拔掉副屏后小窗不越界；③ 1000 个文件批量移动零丢失（前后 hash 对比）；④ 重启系统后 60s 内自动出现；⑤ 双击两次只有一个实例</td><td>不追求 OS 级拖放（D2 只做技术验证，不进排期）</td></tr>
+<tr><td><strong>M4</strong><br>安全硬化</td><td>密文格式 v2（版本字节 + 参数入库 + AAD）；改主密码流程；日志脱敏；删除 <code>ledger.amount</code> 影子列（v3 迁移）</td><td>① 篡改任一密文 → 解密失败但不崩、不影响其他条目；② 改主密码后全部条目可解；③ 迁移脚本幂等（连跑两次结果一致）；④ 日志中 grep 不到任何明文密码/主密码</td><td>不做进程隔离、不做密钥硬件保护（超出定位）</td></tr>
+<tr><td><strong>M5</strong><br>打包发布</td><td>onedir 打包 + 图标/版本文件 + 日志与顶层异常 + 干净虚机验收 + README 重写 + 发布检查单</td><td>§6.6 的 11 项全过；冷启动 ≤ 5s；首启无缺失 DLL/无 Python 依赖；卸载无残留启动项</td><td>不做安装器（除非用户明确要求 NSIS/Inno）</td></tr>
+</tbody>
+</table>
+
+<div class="box">
+  <h4>为什么 M1 排在 M2 之前（而不是先补功能再补数据）</h4>
+  <p>因为 M2 要加的每一张新表、每一个新列（<code>panel_target</code>、<code>enc_ver</code>、<code>amount_cents</code>、<code>updated_at</code>）都需要迁移能力。如果先补功能，这 4 处改动会各自用"<code>CREATE TABLE IF NOT EXISTS</code> 试试看"的方式落地，等 M1 再来统一，就要面对一堆已经上线但版本号未知的库。<strong>迁移框架必须先于所有表结构变更落地</strong>——这是本方案排序上最不容妥协的一条。</p>
+</div>
+
+<h2 id="s10"><span class="num">10</span>验收标准</h2>
+
+<h3>10.1 功能验收</h3>
+
+<p>以《需求文档.md》v1.1 的 28 个可验证功能点为清单（详见 <a href="#s1-2">1.2 矩阵</a>），逐项确认"有 UI 入口 + 能完成一次完整操作"：</p>
+
+<table>
+<thead><tr><th style="width:22%">模块</th><th style="width:44%">必须能完成的操作</th><th style="width:34%">判定方法</th></tr></thead>
+<tbody>
+<tr><td>仪表盘</td><td>看到本月余额/收入/支出、预算进度、超支提示、低库存计数</td><td>造 3 笔收入 5 笔支出 + 设预算 → 数字手算核对</td></tr>
+<tr><td>记账</td><td>新增含标签与凭证图的记录、按月筛选、按分类统计、管理分类、设预算、导出 CSV</td><td>导出文件用 Excel 打开，中文不乱码，标签/凭证列非空</td></tr>
+<tr><td>库存</td><td>新增物品、±数量并留流水、设低库存阈值看预警、借出并归还、搜索排序、导出</td><td>流水条数 = 变更次数；借还后 <code>returned=1</code> 且有归还日期</td></tr>
+<tr><td>收藏夹</td><td>粘贴 URL 自动带出标题（无网时优雅降级）、标签筛选、点击用默认浏览器打开</td><td>断网状态下新增不阻塞、不报错，标题回落为域名</td></tr>
+<tr><td>密码本</td><td>设主密码 → 重启 → 解锁 → 新增/复制/TOTP/生成器 → 静置自动锁 → 改主密码</td><td>复制后 5s 剪贴板为空；静置 5min 后页面转锁定态</td></tr>
+<tr><td>悬浮小窗</td><td>开关、拖动、吸附、记住位置、批量暂存、复制/移动、同名重命名</td><td>同名文件落地为 <code>报告(1).pdf</code>；重启后位置一致</td></tr>
+<tr><td>设置</td><td>切换深浅色（含跟随系统）、切换中英文、开关开机自启、开关小窗</td><td>切换语言后导航与页面文案同步变化；自启状态回读一致</td></tr>
+</tbody>
+</table>
+
+<h3>10.2 技术验收指标</h3>
+
+<table>
+<thead><tr><th style="width:26%">指标</th><th style="width:24%">目标值</th><th style="width:50%">测量方式</th></tr></thead>
+<tbody>
+<tr><td>冷启动（开发态）</td><td>≤ 3s</td><td>从 <code>python main.py</code> 到主窗可见</td></tr>
+<tr><td>冷启动（打包后）</td><td>≤ 5s</td><td>干净虚机双击 exe 计时</td></tr>
+<tr><td>页面切换</td><td>≤ 300ms</td><td>记账页 1000 条数据下点击导航</td></tr>
+<tr><td>密码本解锁</td><td>≤ 500ms</td><td>100 条记录，输入主密码到列表可见</td></tr>
+<tr><td>单条加解密</td><td>≤ 5ms</td><td>会话密钥复用后（对比现状 35.7ms/条）</td></tr>
+<tr><td>迁移耗时</td><td>≤ 2s</td><td>1 万条 <code>ledger</code> + 2 千条流水</td></tr>
+<tr><td>备份耗时</td><td>≤ 10s</td><td>5000 行 + 200 张附件图</td></tr>
+<tr><td>CSV 导出</td><td>≤ 2s</td><td>1 万行；Excel 打开正常</td></tr>
+<tr><td>批量移动</td><td>1000 文件无丢失</td><td>逐文件 sha256 前后对比</td></tr>
+<tr><td>依赖告警</td><td>0</td><td><code>-W error::DeprecationWarning</code> 不中断</td></tr>
+<tr><td>未捕获异常</td><td>0</td><td>冒烟脚本遍历全部页面与主要操作</td></tr>
+</tbody>
+</table>
+
+<h3>10.3 数据安全验收</h3>
+
+<ol class="tight">
+  <li><strong>加密可证</strong>：用十六进制工具打开 <code>moneybook.db</code>，搜索任一测试密码明文 → 搜不到；<code>secret.password</code> 列内容为 base64 密文。</li>
+  <li><strong>篡改可检</strong>：手工改动某个密文的一个字节 → 该条解密报"解密失败"，其余条目不受影响，应用不崩。</li>
+  <li><strong>主密码不落盘</strong>：全库与日志中 grep 主密码明文 → 无命中；<code>setting</code> 表只有 verifier。</li>
+  <li><strong>迁移可回</strong>：任一迁移步骤失败后，库能回到迁移前状态且数据完整（用行数与 checksum 验证）。</li>
+  <li><strong>降级被拒</strong>：把 <code>user_version</code> 手工改成 99 → 旧版程序拒绝启动并给出可读提示，<strong>不修改库</strong>。</li>
+  <li><strong>隐私不外泄</strong>：<code>git status --ignored</code> 与打包产物中均不含 <code>moneybook.db</code>、<code>attachments/</code>。</li>
+</ol>
+<h2 id="s11"><span class="num">11</span>附录</h2>
+
+<h3 id="s11-1">A. 关键接口基线（写作时点的事实）</h3>
+
+<table>
+<thead><tr><th style="width:34%">事实</th><th style="width:22%">位置</th><th style="width:44%">对设计的影响</th></tr></thead>
+<tbody>
+<tr><td><code>month_summary()</code> 返回 <code>{"income","expense","balance"}</code></td><td><a href="file:///workspace/moneybook-gl1qher6/db.py#L246-L260">db.py:246-260</a></td><td>两个调用方的解包写法必须改；接口形态（dict）保留，因为它更适合扩展到"笔数/最大单笔"等字段</td></tr>
+<tr><td><code>get_conn()</code> 无 timeout/PRAGMA 仅 foreign_keys</td><td><a href="file:///workspace/moneybook-gl1qher6/db.py#L32-L37">db.py:32-37</a></td><td>统一进 <code>conn.tx()</code>，加 busy_timeout/synchronous/事务上下文</td></tr>
+<tr><td>9 张表全部为弱类型，无 CHECK</td><td><a href="file:///workspace/moneybook-gl1qher6/db.py#L47-L154">db.py:47-154</a></td><td>v2 迁移的主要工作量</td></tr>
+<tr><td>密文格式 <code>base64(salt‖nonce‖ct)</code>，KDF 参数硬编码</td><td><a href="file:///workspace/moneybook-gl1qher6/crypto.py#L27-L83">crypto.py:27-83</a></td><td>v2 需版本字节与参数入库；过渡期先做 key 缓存</td></tr>
+<tr><td>verifier 是"固定明文加密"</td><td><a href="file:///workspace/moneybook-gl1qher6/crypto.py#L90-L100">crypto.py:90-100</a></td><td>可离线爆破（不可避免）；靠迭代次数与弱密码提示缓解，威胁模型要写清</td></tr>
+<tr><td>页面导航四元组 + 每次重建</td><td><a href="file:///workspace/moneybook-gl1qher6/main.py#L22-L56">main.py:22-56</a></td><td>改 <code>PageSpec</code>，用适配器渐进迁移</td></tr>
+<tr><td>小窗为 overlay，无拖放入口</td><td><a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L109-L129">filepanel.py:109-129</a>、<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L79-L85">79-85</a></td><td>PanelHost 抽象 + 剪贴板导入</td></tr>
+<tr><td>自启写 <code>.bat</code> + <code>.url</code>，<code>_main_path()</code> 硬指 <code>main.py</code></td><td><a href="file:///workspace/moneybook-gl1qher6/trayapi.py#L48-L85">trayapi.py:48-85</a></td><td>改注册表 Run + <code>sys.frozen</code> 分支</td></tr>
+<tr><td>DB 路径 = <code>__file__</code> 目录</td><td><a href="file:///workspace/moneybook-gl1qher6/db.py#L23-L25">db.py:23-25</a></td><td>改 <code>%APPDATA%</code> + 便携标记 + 老库迁移</td></tr>
+<tr><td><code>requirements.txt</code> 无上界</td><td><a href="file:///workspace/moneybook-gl1qher6/requirements.txt">requirements.txt</a></td><td>精确 pin 到 0.24.1 世代</td></tr>
+</tbody>
+</table>
+
+<h3 id="s11-2">B. 待真机验证清单</h3>
+
+<p>下面这些结论无法在 Linux 沙箱里验证（本次核对环境为 Python 3.13.5 / SQLite 3.46.1，无 Windows GUI）。落地前必须在 Windows 10/11 真机上逐条确认，否则相应设计要降级：</p>
+
+<table>
+<thead><tr><th style="width:6%">#</th><th style="width:52%">待验证</th><th style="width:42%">若失败的应对</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>Flet 0.24.1 上 <code>page.overlay</code> + <code>Container(left/top)</code> 的定位与拖动是否可用</td><td>overlay 定位退化 → 改用 <code>Stack</code> 内的相对定位，或直接上第二窗口</td></tr>
+<tr><td>2</td><td>0.24.1 是否支持开出第二个 OS 窗口（置顶/无边框/可拖动）</td><td>不支持 → 走 overlay 兜底（决策 D5 的 A 分支）</td></tr>
+<tr><td>3</td><td><code>flet pack</code> / PyInstaller 打包后 <code>fletd</code> 与 Flutter 客户端能否正常起</td><td>起不来 → 改 onedir + 显式 <code>--collect-all flet</code>，或参考 flet 官方打包文档</td></tr>
+<tr><td>4</td><td>首次运行是否弹 Windows 防火墙允许提示（本地端口）</td><td>会弹 → README 与首启提示里主动解释"仅本机回环，不联网"</td></tr>
+<tr><td>5</td><td>125%/150% DPI 与双屏下的窗口/控件坐标换算</td><td>偏差大 → 只持久化"相对工作区的比例"而非绝对像素</td></tr>
+<tr><td>6</td><td>剪贴板读 <code>CF_HDROP</code>（ctypes）在资源管理器 Ctrl+C 后可用</td><td>失败 → 退化为 FilePicker 选择文件</td></tr>
+<tr><td>7</td><td><code>webbrowser.open</code> 在打包后能否正确唤起默认浏览器</td><td>失败 → 改用 <code>os.startfile</code>（Windows 专用）</td></tr>
+<tr><td>8</td><td>tkinter 改用 <code>FilePicker</code> 后目录选择是否可用</td><td>失败 → 保留 tkinter 并接受体积/闪窗代价</td></tr>
+</tbody>
+</table>
+
+<h3 id="s11-3">C. 决策记录索引</h3>
+
+<table>
+<thead><tr><th style="width:8%">编号</th><th style="width:30%">决策</th><th style="width:20%">所在章节</th><th style="width:42%">被否方案</th></tr></thead>
+<tbody>
+<tr><td>D1</td><td>分层：UI → 服务 → 数据，横向能力单向调用</td><td><a href="#s2-1">2.1</a></td><td>直连 db；引入 ORM</td></tr>
+<tr><td>D2</td><td>迁移：<code>user_version</code> + 线性注册表 + 快照 + 禁止降级</td><td><a href="#s3-3">3.3</a></td><td>自建迁移表；Alembic；不做版本</td></tr>
+<tr><td>D3</td><td>连接：每次新连接 + <code>tx()</code> 上下文 + 写锁</td><td><a href="#s3-5">3.5</a></td><td>全局单连接；线程本地；连接池</td></tr>
+<tr><td>D4</td><td>Flet 精确锁 0.24.1 + <code>ui/kit.py</code> 收敛</td><td><a href="#s4-3">4.3</a></td><td>立即升 1.1.x；锁 0.21.2；不锁</td></tr>
+<tr><td>D5</td><td>PanelHost 抽象，M3 按 窗口 → overlay → 进程 顺序试</td><td><a href="#s5-2">5.2</a></td><td>只做 overlay；只做独立进程</td></tr>
+<tr><td>D6</td><td>自启走注册表 Run + 回读校验 + 单实例互斥</td><td><a href="#s5-4">5.4</a></td><td>启动文件夹 bat/lnk；任务计划</td></tr>
+<tr><td>D7</td><td>数据根目录 <code>%APPDATA%\MoneyBook</code> + 便携标记 + 复制式迁移</td><td><a href="#s6-2">6.2</a></td><td>继续写程序目录；写 <code>%LOCALAPPDATA%</code></td></tr>
+<tr><td>D8</td><td>WAL 开启 + 在线备份 + 同步盘降级</td><td><a href="#s3-6">3.6</a></td><td>不开 WAL 只改文档；开 WAL 但保留文件拷贝备份</td></tr>
+<tr><td>D9</td><td>金额改整数分存储</td><td><a href="#s3-2">3.2</a></td><td>维持 REAL；用 DECIMAL</td></tr>
+<tr><td>D10</td><td>文件进小窗：剪贴板 + FilePicker 为主，OS 拖放为增强</td><td><a href="#s5-2">5.2</a></td><td>只等 Flet 原生拖放；强上 OLE</td></tr>
+</tbody>
+</table>
+
+<h3 id="s11-4">D. 术语</h3>
+
+<table>
+<thead><tr><th style="width:24%">术语</th><th style="width:76%">本文含义</th></tr></thead>
+<tbody>
+<tr><td>骨架 / 基线</td><td>提交 <code>720a060</code> 的 2031 行代码，即本文的"现状"</td></tr>
+<tr><td>触点</td><td>代码中直接引用 Flet API 的位置。触点多 = 升级成本高</td></tr>
+<tr><td>会话密钥</td><td>解锁时派生一次、锁定时清零的 32 字节 AES 密钥，进程内持有</td></tr>
+<tr><td>影子列</td><td>迁移期间为兼容保留的旧列（如 <code>ledger.amount</code>），下个版本删除</td></tr>
+<tr><td>双读单写</td><td>能解两种密文格式，但只写新格式。用于格式迁移的过渡期</td></tr>
+<tr><td>PanelHost</td><td>悬浮小窗的形态抽象接口，有三种实现（窗口/浮层/独立进程）</td></tr>
+<tr><td>降级保护</td><td>旧版程序遇到更高 <code>user_version</code> 时拒绝启动，避免静默丢列</td></tr>
+</tbody>
+</table>
+
+<h3 id="s11-5">E. 本文档的取证方式与局限</h3>
+
+<div class="box">
+  <p><strong>取证方式</strong>：① 逐文件通读仓库全部 14 个 Python 文件与 3 份文档；② 对关键缺陷做可执行验证——<code>month_summary</code> 返回值解包（复现 <code>ValueError</code>）、PBKDF2(200k) 单次耗时（5 次平均 35.7ms）、SQLite 每次新建连接开销（2000 次平均 0.276ms）、<code>flet</code> 可用版本与 1.1.4 的 <code>ft.app</code>/<code>ft.colors</code> 存在性（解包 wheel 后直接 <code>hasattr</code> 探测）；③ 用 <code>grep</code> 统计"零调用"的模块与函数，避免凭印象判断。</p>
+  <p><strong>局限</strong>：① 无 Windows 环境，所有 GUI/打包/注册表/剪贴板相关结论为代码审读 + 平台知识推演，已单列附录 B 待真机验证；② 未运行应用本身（沙箱无 flet 桌面运行时），因此"首屏崩溃"是从返回值形态与解包语义推出的必然结论，而非运行时截图；③ Flet 0.25–0.28 的具体 API 变更点未逐一核对，仅确认了 0.24.1 与 1.1.4 两端，中间的世代边界描述为方向性判断。</p>
+</div>
+
+<hr class="soft">
+
+<p style="font-size:13px;color:var(--muted)">
+文档版本 v1.0 · 2026-12-27 · 依据提交 <code>720a060</code> 与《需求文档.md》v1.1<br>
+本文档只做设计与评审，<strong>未修改任何业务代码</strong>。实施顺序见 <a href="#s9">§9</a>，回退开关见 <a href="#s7">§7.1</a>。<br>
+下一步建议：先评审 D1–D10 十项决策（尤其 D4 Flet 版本与 D10 拖放降级），确认后再进入 M0。
+</p>
+
+</main>
+</div>
+</body>
+</html>
