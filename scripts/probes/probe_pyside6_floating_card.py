@@ -232,7 +232,7 @@ def run_selftest(qt, screenshot: str | None) -> int:
     img = QImage(card.size(), QImage.Format_ARGB32_Premultiplied)
     img.fill(Qt.transparent)
     painter = QPainter(img)
-    card.render(painter)
+    card.render(painter, QPoint(0, 0))
     painter.end()
     corner = img.pixelColor(0, 0).alpha()
     outside_arc = img.pixelColor(2, 2).alpha()
