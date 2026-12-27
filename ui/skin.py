@@ -167,6 +167,14 @@ def set_chart_mode(mode: str) -> None:
         logger.warning("保存图表偏好失败：%s", exc)
 
 
+def chart_colors(skin: Skin) -> tuple[tuple[str, ...], str]:
+    """当前生效的图表色板：用户自定义优先，否则跟随皮肤 P-16 默认色。"""
+    custom = settings.chart_palette()
+    if custom:
+        return tuple(custom["colors"]), custom["other"]
+    return tuple(skin.chart), skin.chart_other
+
+
 def background_image(skin: Skin) -> str | None:
     """返回可用的背景资源相对路径；资源缺失返回 None（回退纯色/渐变）。"""
     if not skin.image:

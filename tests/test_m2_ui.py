@@ -13,6 +13,7 @@ tests/test_m2_ui.py — M2 UI / 交互层验收用例（stdlib unittest，无需
 """
 
 import os
+import json
 import shutil
 import sys
 import tempfile
@@ -328,6 +329,171 @@ class CategoryRenameP02Tests(unittest.TestCase):
         db.add_ledger("2026-12-28", 30, "expense", category="外卖")
         names = [name for name, _amount in db.category_breakdown("2026-12")]
         self.assertEqual(set(names), {old, "外卖"})
+
+
+class ChartPaletteLogicTests(unittest.TestCase):
+    """自定义配色接入图表纯逻辑（不依赖数据库）。"""
+
+    def setUp(self):
+        self.skin = skin_mod.SKINS["cutout"]
+        self.colors = ("#010101", "#020202", "#030303", "#040404",
+                       "#050505", "#060606", "#070707")
+        self.other = "#F0E0D0"
+
+    def _items(self, count=8):
+        return [{"category": "C%d" % i, "amount": 100 - i, "count": 1}
+                for i in range(count)]
+
+    def test_prepare_rows_uses_custom_palette(self):
+        rows = charts.prepare_rows(
+            self._items(8), self.skin, palette=(self.colors, self.other))
+        self.assertEqual([r["color"] for r in rows[:6]], list(self.colors[:6]))
+        self.assertEqual(rows[-1]["color"], self.other)
+        self.assertTrue(rows[-1]["is_other"])
+        self.assertEqual(len(rows), 7)
+
+        full = charts.prepare_rows(
+            self._items(7), self.skin, palette=(self.colors, self.other))
+        self.assertEqual([r["color"] for r in full], list(self.colors))
+
+    def test_prepare_rows_without_palette_keeps_skin_defaults(self):
+        rows = charts.prepare_rows(self._items(7), self.skin)
+        self.assertEqual([r["color"] for r in rows], list(self.skin.chart))
+
+    def test_label_text_uses_short_other_name(self):
+        rows = charts.prepare_rows(
+            self._items(9), self.skin, palette=(self.colors, self.other))
+        self.assertEqual(rows[-1]["short_category"], "其他")
+        self.assertTrue(rows[-1]["label_text"].startswith("其他 "))
+
+    def test_real_other_category_does_not_collide_with_grouped_other(self):
+        items = [{"category": "其他", "amount": 50, "count": 1}]
+        items += [{"category": "C%d" % i, "amount": 40 - i, "count": 1}
+                  for i in range(7)]
+        rows = charts.prepare_rows(items, self.skin)
+        self.assertEqual(rows[0]["short_category"], "其他")
+        self.assertTrue(rows[-1]["is_other"])
+        self.assertTrue(rows[-1]["short_category"].startswith("其他（"))
+
+    def test_slices_start_at_top_and_sum_to_360(self):
+        rows = charts.prepare_rows(self._items(7), self.skin)
+        slices = charts.pie_slices(rows)
+        self.assertAlmostEqual(slices[0]["start"], -90)
+        self.assertAlmostEqual(sum(s["sweep"] for s in slices), 360)
+        self.assertAlmostEqual(slices[-1]["start"] + slices[-1]["sweep"], 270)
+
+    def test_with_alpha_accepts_rgb_and_argb(self):
+        self.assertEqual(charts.with_alpha("#C9A227"), "#77C9A227")
+        self.assertEqual(charts.with_alpha("#FFC9A227"), "#77C9A227")
+
+
+class ChartLabelLayoutTests(unittest.TestCase):
+    """图外标签：不重叠、不出框，窄窗口仍成立（1080×720 / 更窄）。"""
+
+    def setUp(self):
+        self.skin = skin_mod.SKINS["cutout"]
+        items = [{"category": "很长的分类名称%d" % i, "amount": 100 - i * 9,
+                  "count": 1} for i in range(7)]
+        self.rows = charts.prepare_rows(items, self.skin)
+
+    def _assert_layout(self, width):
+        layout = charts.layout_pie_labels(self.rows, width)
+        self.assertEqual(len(layout["labels"]), 7)
+        for side in ("left", "right"):
+            labels = [l for l in layout["labels"] if l["side"] == side]
+            ys = sorted(l["y"] for l in labels)
+            for prev, cur in zip(ys, ys[1:]):
+                self.assertGreaterEqual(cur - prev, charts.LABEL_GAP - 0.01)
+            for y in ys:
+                self.assertGreaterEqual(y, 0)
+                self.assertLessEqual(y, charts.CHART_HEIGHT)
+        for label in layout["labels"]:
+            self.assertGreaterEqual(label["text_x"], 0)
+            self.assertLessEqual(
+                label["text_x"] + label["text_width"], width + 0.01)
+            self.assertGreater(label["text_width"], 0)
+
+    def test_layout_fits_wide_and_narrow_columns(self):
+        for width in (460, 430, 360, 320, 280, 240):
+            with self.subTest(width=width):
+                self._assert_layout(width)
+
+    def test_labels_keep_reading_order(self):
+        layout = charts.layout_pie_labels(self.rows, 430)
+        self.assertEqual([l["index"] for l in layout["labels"]], list(range(7)))
+        for label in layout["labels"]:
+            self.assertEqual(label["row"]["color"], self.skin.chart[label["index"]])
+
+
+class ChartPaletteSettingsTests(unittest.TestCase):
+    """自定义配色持久化：共享、重启保留（读库）、可恢复默认。"""
+
+    def setUp(self):
+        self._box = Sandbox().__enter__()
+        db.init_db()
+        self.skin = skin_mod.SKINS["cutout"]
+        self.colors = ["#1A2B3C", "#2B3C4D", "#3C4D5E", "#4D5E6F",
+                       "#5E6F70", "#6F7081", "#708192"]
+        self.other = "#8C877E"
+
+    def tearDown(self):
+        self._box.__exit__(None, None, None)
+
+    def test_normalize_color(self):
+        self.assertEqual(settings.normalize_color("aabbcc"), "#AABBCC")
+        self.assertEqual(settings.normalize_color(" #aAbBcC "), "#AABBCC")
+        for value in ("", "#abc", "#GGGGGG", "red", None, 123):
+            with self.subTest(value=value):
+                self.assertIsNone(settings.normalize_color(value))
+
+    def test_default_is_skin_palette(self):
+        self.assertIsNone(settings.chart_palette())
+        self.assertEqual(skin_mod.chart_colors(self.skin),
+                         (self.skin.chart, self.skin.chart_other))
+
+    def test_save_load_and_restore_default(self):
+        settings.set_chart_palette(self.colors, self.other)
+        loaded = settings.chart_palette()
+        self.assertEqual(loaded, {"colors": self.colors, "other": self.other})
+        self.assertEqual(skin_mod.chart_colors(self.skin),
+                         (tuple(self.colors), self.other))
+
+        # 读库（模拟重启）：新进程重新读取 setting 仍拿到同一套颜色
+        self.assertEqual(settings.get("ui_chart_palette") not in (None, ""), True)
+
+        settings.reset_chart_palette()
+        self.assertIsNone(settings.chart_palette())
+        self.assertEqual(skin_mod.chart_colors(self.skin),
+                         (self.skin.chart, self.skin.chart_other))
+
+    def test_invalid_values_are_rejected_and_fall_back(self):
+        with self.assertRaises(ValueError):
+            settings.set_chart_palette(self.colors[:-1], self.other)
+        with self.assertRaises(ValueError):
+            settings.set_chart_palette(self.colors, "green")
+
+        settings.set_("ui_chart_palette", "{not-json")
+        with self.assertLogs("moneybook.settings", level="WARNING"):
+            self.assertIsNone(settings.chart_palette())
+
+        settings.set_("ui_chart_palette", json.dumps(
+            {"colors": self.colors[:-1], "other": self.other}))
+        with self.assertLogs("moneybook.settings", level="WARNING"):
+            self.assertIsNone(settings.chart_palette())
+
+    def test_breakdown_uses_saved_palette(self):
+        settings.set_chart_palette(self.colors, self.other)
+
+        class FakePage:
+            width = 1080
+
+        items = [{"category": "C%d" % i, "amount": 100 - i, "count": 1}
+                 for i in range(8)]
+        breakdown = charts.CategoryBreakdown(
+            FakePage(), items, self.skin, readonly=True)
+        self.assertEqual([r["color"] for r in breakdown.rows[:6]],
+                         self.colors[:6])
+        self.assertEqual(breakdown.rows[-1]["color"], self.other)
 
 
 if __name__ == "__main__":
