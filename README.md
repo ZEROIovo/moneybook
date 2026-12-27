@@ -133,16 +133,92 @@ moneybook/
 
 | 文件 / 目录 | 说明 |
 | --- | --- |
-| `moneybook.db` | 全部业务数据（SQLite，**未启用 WAL**，使用默认回滚日志 `journal_mode=delete`） |
-| `moneybook.db.bak` | 恢复数据库时的自动备份 |
+| `moneybook.db` | 全部业务数据（SQLite，已启用 WAL） |
+| `moneybook.db-wal` / `-shm` | WAL 日志（正常运行时存在，随连接关闭自动清理，**不要手删**） |
+| `moneybook.db.bak` | 上一次成功还原前的稳定备份（由本次 `.bak.<run_id>` 提升而来） |
+| `moneybook.db.bak.<run_id>` | 还原切换期间的本次唯一备份；仅在 marker 标记 `db_renamed` 后才用于恢复 |
+| `moneybook.db.migrate-v<旧版本>.bak` | 升级前自动快照（如 `migrate-v1.bak`、`migrate-v2.bak`） |
+| `moneybook.db.restore.tmp` | 还原临时库（校验/迁移完成后才切换；异常清理） |
 | `moneybook_attachments/` | 记账凭证图片（库里只存相对路径） |
+| `moneybook_attachments.bak/` | 上一次成功还原前的附件目录 |
+| `moneybook_attachments.bak.<run_id>/` | 还原切换期间的本次唯一附件备份 |
+| `moneybook_attachments.restore.tmp/` | 还原临时附件目录（同卷，最后一次 rename） |
+| `.restore-in-progress` | 还原 marker（`marker_version=2` / run_id / phase / db_renamed / att_renamed / 本事务路径）；兼容 5ebce89 旧 marker（无 run_id/flags，按稳定 `.bak` 回滚） |
+| `*.restore-failed.<run_id>` | 恢复时被替换下来的新附件目录（保留待查，不静默删） |
+| `moneybook-backup-YYYYMMDD-HHMM.zip` | `db.backup_to()` 缺省备份名 |
 
 > 打包态不能把数据放 exe 目录：`-F` 单文件模式运行时解压在 `%TEMP%\_MEIxxxx`，退出即删。
+> 测试/调试可用环境变量 `MONEYBOOK_DATA_DIR` 指向临时目录。
 
-> 为什么没有开 WAL：`db.get_conn()` 没有设置 `PRAGMA journal_mode`，实测为 `delete`；而 `backup_to()` / `restore_from()` 是直接复制主库文件，若启用 WAL 还需一并处理 `-wal` / `-shm` 的 checkpoint 与清理，属于数据层改动，留待后续里程碑，本文档按现状描述。
+### 7.1 Schema 版本与迁移
 
-数据库备份/恢复由 `db.backup_to(dest)` / `db.restore_from(src)` 提供，
-恢复前会自动把当前库备份为 `.bak`，避免误操作丢数据。
+数据库版本记录在 `PRAGMA user_version`：v1 = M0 之前的骨架库（未写版本号），v2 = M1 基建，
+v3 = 当前版本（分类唯一约束修正）。
+`db.init_db()` 启动时先用**只读连接**读 `user_version`：高于程序支持版本立即抛错、零写入；
+随后建表、写入空库预设分类，最后进入 `db_migrations.run()`：
+
+1. 预检版本（零写入）→ `BEGIN IMMEDIATE` → **锁后重读版本**；
+   锁后版本 > 当前支持版本：直接抛错回滚，**绝不使用快照恢复**；
+2. 用**第二连接**在锁内取快照 `moneybook.db.migrate-v<旧版本>.bak`（同一连接事务内不能 backup）；
+3. 事务内 `ensure_columns` + 版本脚本 → 提交；
+4. 失败只 `ROLLBACK`；仅当 rollback 失败或 rollback 后 `integrity_check` 不通过时，才用快照恢复。
+
+v3 迁移（`_migrate_v2_to_v3`）：`ledger_category` 的唯一约束由 `name` 改为 `(name, type)`。
+SQLite 无法直接修改约束，迁移在事务内重建表（复制全部行并保留 id），再补齐 14 条默认分类。
+覆盖路径：新库直接 14 条；v1/v2 旧库升级后补回缺失的默认项（含收入「其他」）达到 14 条；
+自定义分类保留且 id 不变。
+
+### 7.2 备份
+
+`db.backup_to(dest=None)`：先 `wal_checkpoint(TRUNCATE)` 并断言无 `-wal` 残留，再用 SQLite
+在线备份 API 生成一致快照，连同 `moneybook_attachments/` 打成 zip（含 `manifest.json`，
+`app_id=com.moneybook.desktop`）。`dest` 缺省为数据目录 `moneybook-backup-YYYYMMDD-HHMM.zip`；
+`dest` 不允许等于或位于附件目录内。备份与还原互斥，第二个操作直接拒绝。
+
+> WAL：`db.conn()` / `db.get_conn()` **先**无条件拒绝共享/UNC 路径，再设置 `PRAGMA
+> journal_mode=WAL` 并读回实际模式。本地盘不支持 WAL 时降级为 `delete`，通过
+> `db.journal_status()` 与 `logging.warning` 暴露 `JOURNAL_FALLBACK`。
+> **映射网络盘在系统看来是本地盘，无法可靠识别**；如数据放在网络位置请使用 UNC 并在真机确认。
+> 备份/还原按实际日志模式处理（非 WAL 时没有 `-wal`）。
+
+### 7.3 还原原子性与崩溃恢复
+
+`db.restore_from(src)` 不在现库上原地写：
+
+1. 包内库/附件先解到临时位置，校验 `integrity_check`、`foreign_key_check`、`user_version`；
+   zip 成员逐组件拒绝 `:`、盘符、`CON/NUL/COM1` 等保留名、尾随点/空格、上跳路径，
+   并用 `abspath + commonpath` 兜底；同时限制条目数与解压体积；
+2. 用 backup API 写成同卷 `moneybook.db.restore.tmp`，在临时库上完成 schema 迁移并复检；
+3. 写 `.restore-in-progress`：记录本次 `run_id`、唯一 `.bak.<run_id>` 路径、
+   `db_renamed` / `att_renamed` 标志；标志在 rename **前**置真，恢复时还要求路径存在；
+4. 旧库/旧附件 rename 为唯一 `.bak.<run_id>`，临时文件一次 `os.replace` 上线；
+   phase=`committed` 后才删除 marker，再把唯一备份提升为稳定 `.bak`；
+5. 任一步失败立即回滚；`.bak` 清理失败会显式报错，不静默吞。进程被杀时，
+   下次 `db.init_db()` 只按 marker 记录的本事务路径与标志恢复，**不会误用旧 `.bak`**；
+   marker 损坏/为空时：主库存在则只清理 marker，主库缺失则明确报错。
+   若标志为真但对应唯一备份缺失：主库/附件目录也缺失 → 抛错且不新建空库；
+   主库/附件目录仍在 → 仅 warning 并保留唯一备份路径与 marker，等待人工处理。
+   旧版 marker（无 `run_id`/flags）按 phase 与稳定 `.bak` 回滚；备份缺失且主库缺失同样抛错。
+
+### 7.4 并发与进程内互斥
+
+`services/backup.py` 的 `DATA_LOCK`（`threading.RLock`）包住备份、还原、崩溃恢复与
+`db.init_db()` 迁移段；还原/备份使用非阻塞获取，第二个操作直接抛 `RestoreError`，
+不会互相破坏。跨进程双开互斥（`CreateMutexW`，ADR-008/M7）仍未实现，运行期间请只开一个实例。
+
+> 范围说明：**M1 只交付数据层（迁移 + 备份/还原服务）**，备份/还原 UI 入口另立任务。
+
+### 7.5 Windows 真机验收命令（需 Windows 真机确认）
+
+```bat
+python -m venv .venv && .venv\Scripts\pip install -r requirements.txt
+.venv\Scripts\python -m unittest discover -s tests -v
+.venv\Scripts\python main.py
+```
+
+手工项：共享/UNC 路径应被明确拒绝（映射网络盘另测）；备份到 U 盘后还原，附件与分类完整；
+还原过程中强杀进程后重启，数据应回到还原前且无 `.restore-in-progress` 残留；
+在设置页读取 `db.journal_status()`，确认降级状态可见。
 
 ---
 
@@ -150,20 +226,26 @@ moneybook/
 
 | 表 | 关键字段 |
 | --- | --- |
-| `ledger` | id, date, amount, type, category, account, tags, note, attachment, created_at |
-| `ledger_category` | id, name, type（expense/income）, is_default（无排序字段，按 id 排序） |
+| `ledger` | id, date, amount, type, category, account, tags, note, attachment, created_at, updated_at |
+| `ledger_category` | id, name, type（expense/income）, is_default；`UNIQUE(name, type)`，收支各有「其他」 |
 | `ledger_budget` | month（主键）、amount |
 | `inventory` | id, name, quantity, unit, location, low_stock, note, created_at |
 | `inventory_log` | 库存变动流水（外键级联删除） |
 | `loan` | item_id, borrower, loan_date, due_date, returned, return_date, note |
 | `bookmark` | id, title, url, description, icon, tags, created_at |
-| `secret` | id, title, username, password(BLOB 密文), url, note, totp, created_at |
+| `secret` | id, title, username, password(BLOB 密文), url, note, totp, created_at, enc_version |
 | `setting` | key / value 键值对 |
+| `panel_target` | id, path, label, sort（小窗常用目标文件夹） |
+
+v2 新增索引：`idx_ledger_date`、`idx_ledger_month_type`、`idx_inventory_log_item`、`idx_loan_item`、`idx_secret_title`。
 
 默认分类（学生向）：
 
 - **支出**：餐饮、交通、购物、文具、娱乐、学习、话费、日用、其他
 - **收入**：生活费、兼职、奖学金、红包、其他
+
+> v3 起 `UNIQUE(name, type)`，收入/支出各保留一个「其他」，默认分类共 14 条（支出 9 / 收入 5）。
+> 旧库升级会自动补回此前被 `UNIQUE(name)` 丢弃的收入「其他」。
 
 ---
 
@@ -176,6 +258,9 @@ moneybook/
 3. **小窗文件拖入（on_drop）** —— 目前以 `on_hover` 占位，需按实际 Flet 版本补上拖拽事件
 4. **小窗吸附屏幕边缘** —— `_snap_edge()` 已实现，尚未接入拖动回调
 5. **剪贴板文本历史** —— 次要功能，尚未细化
+6. **备份 / 还原 UI 入口** —— M1 只交付数据层，设置页按钮另立任务
+7. **跨进程双开互斥** —— 进程内已有 `DATA_LOCK`（第二个还原会被拒绝）；`CreateMutexW` 属 ADR-008/M7，尚未实现
+8. **备份/还原 UI 读取 `db.journal_status()`** —— 数据层已暴露降级状态，界面接入待 UI 任务
 
 ---
 

@@ -4,6 +4,20 @@
 *.db-shm
 *.db.bak
 *.bak
+moneybook.db.bak.*
+moneybook_attachments.bak.*
+# 附件 / 素材目录（凭证图片、小窗暂存上传素材等隐私数据）
+.attachments/
+moneybook_attachments/
+moneybook_attachments.bak/
+attachments/
+# 备份 / 还原临时文件
+moneybook-backup-*.zip
+*.restore.tmp
+moneybook_attachments.restore.tmp/
+.restore-in-progress
+.restore-in-progress.tmp
+*.restore-failed.*
 
 # —— Python ——
 __pycache__/
@@ -18,6 +32,8 @@ env/
 build/
 dist/
 *.spec
+# 例外：双 target 打包脚本是源码，必须入库（见架构文档 M0/M7）
+!MoneyBook.spec
 *.exe
 *.msi
 
