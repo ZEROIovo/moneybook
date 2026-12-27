@@ -6,19 +6,34 @@ utils/export.py — 数据导出 / 备份辅助
 """
 
 import csv
+import os
 
 import db
 
+# CSV 表头（顺序与输出一致；Excel 打开按 utf-8-sig 识别，中文不乱码）
+LEDGER_CSV_HEADER = (
+    "ID", "日期", "金额", "类型", "分类", "账户", "标签", "备注",
+    "凭证", "创建时间", "更新时间",
+)
 
-def export_ledger_csv(dest_path):
-    """导出全部记账记录为 CSV。返回 dest_path。"""
-    rows = db.list_ledger()
+
+def export_ledger_csv(dest_path, month=None):
+    """导出记账记录为 CSV（行数 = 记录数 + 1 表头），返回 dest_path。
+
+    month: 'YYYY-MM' 只导出该月；缺省导出全部记录。
+    """
+    rows = db.list_ledger(month=month)
+    parent = os.path.dirname(os.path.abspath(dest_path))
+    os.makedirs(parent, exist_ok=True)
     with open(dest_path, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
-        w.writerow(["id", "日期", "金额", "类型", "分类", "账户", "备注", "创建时间"])
+        w.writerow(LEDGER_CSV_HEADER)
         for r in rows:
-            w.writerow([r["id"], r["date"], r["amount"], r["type"],
-                        r["category"], r["account"], r["note"], r["created_at"]])
+            w.writerow([
+                r["id"], r["date"], r["amount"], r["type"], r["category"] or "",
+                r["account"] or "", r["tags"] or "", r["note"] or "",
+                r["attachment"] or "", r["created_at"] or "", r["updated_at"] or "",
+            ])
     return dest_path
 
 

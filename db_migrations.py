@@ -16,8 +16,9 @@ db_migrations.py — SQLite schema 版本迁移（ADR-003）
 import os
 import sqlite3
 
-# 当前程序支持的 schema 版本（v1 = M0 之前的骨架库，v2 = M1 基建，v3 = 分类唯一约束修正）
-SCHEMA_VERSION = 3
+# 当前程序支持的 schema 版本
+#   v1 = M0 之前的骨架库，v2 = M1 基建，v3 = 分类唯一约束修正，v4 = M2 分类软删除
+SCHEMA_VERSION = 4
 
 # 学生向默认分类（收入/支出各有「其他」，共 14 条）
 DEFAULT_EXPENSE = ("餐饮", "交通", "购物", "文具", "娱乐", "学习", "话费", "日用", "其他")
@@ -29,6 +30,7 @@ DEFAULT_CATEGORIES = (tuple((n, "expense") for n in DEFAULT_EXPENSE)
 COLUMN_UPGRADES = (
     ("ledger", "updated_at", "TEXT"),
     ("secret", "enc_version", "INTEGER NOT NULL DEFAULT 1"),
+    ("ledger_category", "is_active", "INTEGER NOT NULL DEFAULT 1"),
 )
 
 
@@ -125,10 +127,23 @@ def _migrate_v2_to_v3(conn):
     seed_default_categories(conn)
 
 
+def _migrate_v3_to_v4(conn):
+    """v3 → v4：分类软删除列 `is_active` + 账户自动补全用的索引。
+
+    软删除而不是物理删除：`ledger.category` 存的是分类名文本，历史记录因此
+    永远显示记账当时的分类名；被删分类只从下拉里消失（`is_active=0`）。
+    """
+    ensure_column(conn, "ledger_category", "is_active", "INTEGER NOT NULL DEFAULT 1")
+    conn.execute("UPDATE ledger_category SET is_active = 1 WHERE is_active IS NULL")
+    # 账户/支付方式自动补全按 account 分组统计
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ledger_account ON ledger(account)")
+
+
 # 有序注册表：每次升级在末尾追加 (版本号, 函数)
 MIGRATIONS = (
     (2, _migrate_v1_to_v2),
     (3, _migrate_v2_to_v3),
+    (4, _migrate_v3_to_v4),
 )
 
 

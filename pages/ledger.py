@@ -7,6 +7,10 @@ pages/ledger.py — 记账模块
   - 月度汇总 + 分类占比（条形展示，Flet 无内置饼图，用进度条近似）
   - 月度预算设置与超支提醒
   - 自定义分类增删
+
+M2 说明：数据层已支持标签 / 凭证图片 / 分类软删除 / 分类占比 / CSV 导出
+（db.add_ledger(tags=...)、db.category_share()、utils.export.export_ledger_csv()），
+本页视觉布局待《M2-UI设计.md》交付后再改，这里只把校验与错误提示接上。
 """
 
 from datetime import date
@@ -22,6 +26,13 @@ def _month():
 
 def build(page: ft.Page):
     state = {"month": _month()}
+
+    def _toast(msg, error=True):
+        """可见提示：校验失败等用户可见的错误统一走 SnackBar。"""
+        page.snack_bar = ft.SnackBar(
+            ft.Text(msg), bgcolor=ft.colors.RED_400 if error else None)
+        page.snack_bar.open = True
+        page.update()
 
     # ---------- 输入控件 ----------
     amount_field = ft.TextField(label="金额", width=130, keyboard_type=ft.KeyboardType.NUMBER)
@@ -39,14 +50,13 @@ def build(page: ft.Page):
     list_col = ft.Column(spacing=6)
     summary_text = ft.Text("", size=14)
 
-    # 下拉选项随类型刷新
+    # 下拉选项随类型刷新（只列启用中的分类）
     def load_cats():
         t = type_dd.value
         opts = [ft.dropdown.Option(c["name"], c["name"])
                 for c in db.list_categories(t)]
         cat_dd.options = opts
-        if opts:
-            cat_dd.value = opts[0].key
+        cat_dd.value = opts[0].key if opts else None
         page.update()
 
     type_dd.on_change = lambda e: load_cats()
@@ -83,20 +93,22 @@ def build(page: ft.Page):
         page.update()
 
     def _del(rid):
+        # 默认保留凭证图片（安全侧）；「一并删除图片」勾选框等 M2-UI 设计稿定稿后接入
         db.delete_ledger(rid)
         refresh()
 
     def add(e):
+        # 金额 > 0、日期格式在数据层统一校验，失败给出可见提示且不落库
         try:
-            amt = float(amount_field.value)
-        except (TypeError, ValueError):
+            db.add_ledger(
+                date_=date_field.value or date.today().isoformat(),
+                amount=amount_field.value, type_=type_dd.value,
+                category=cat_dd.value, account=account_field.value,
+                note=note_field.value,
+            )
+        except db.ValidationError as exc:
+            _toast(str(exc))
             return
-        db.add_ledger(
-            date_=date_field.value or date.today().isoformat(),
-            amount=amt, type_=type_dd.value,
-            category=cat_dd.value, account=account_field.value,
-            note=note_field.value,
-        )
         amount_field.value = ""
         note_field.value = ""
         refresh()
@@ -105,7 +117,12 @@ def build(page: ft.Page):
     month_field = ft.TextField(label="月份(YYYY-MM)", value=state["month"], width=140)
 
     def apply_month(e):
-        state["month"] = month_field.value or _month()
+        try:
+            state["month"] = db.parse_month(month_field.value or _month())
+        except db.ValidationError as exc:
+            _toast(str(exc))
+            return
+        month_field.value = state["month"]
         refresh()
 
     load_cats()

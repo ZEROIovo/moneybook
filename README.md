@@ -13,7 +13,7 @@
 | 模块 | 能做什么 |
 | --- | --- |
 | **总览 Dashboard** | 本月生活费余额、预算进度条、超支 ⚠ 提示、低库存预警 |
-| **记账 Ledger** | 收支记录增删、按月筛选、分类下拉（支出/收入各自一套）、月度收入/支出合计、预算设置、CSV 导出 |
+| **记账 Ledger** | 收支记录增删、按月筛选、分类下拉（支出/收入各自一套）、月度收入/支出合计、预算设置、CSV 导出；M2 数据层已支持标签、凭证图片、分类软删除、分类占比、金额/日期校验 |
 | **库存 Inventory** | 物品数量增减（±1 快捷按钮）、存放位置、低库存标记与预警计数 |
 | **收藏夹 Bookmarks** | 收藏网站标题 / 链接，支持搜索，一键用系统浏览器打开 |
 | **密码本 Secrets** | 主密码解锁后查看条目，密码以 `••••••` 显示，一键复制到剪贴板 |
@@ -139,10 +139,11 @@ moneybook/
 | `moneybook.db.bak.<run_id>` | 还原切换期间的本次唯一备份；仅在 marker 标记 `db_renamed` 后才用于恢复 |
 | `moneybook.db.migrate-v<旧版本>.bak` | 升级前自动快照（如 `migrate-v1.bak`、`migrate-v2.bak`） |
 | `moneybook.db.restore.tmp` | 还原临时库（校验/迁移完成后才切换；异常清理） |
-| `moneybook_attachments/` | 记账凭证图片（库里只存相对路径） |
-| `moneybook_attachments.bak/` | 上一次成功还原前的附件目录 |
-| `moneybook_attachments.bak.<run_id>/` | 还原切换期间的本次唯一附件备份 |
-| `moneybook_attachments.restore.tmp/` | 还原临时附件目录（同卷，最后一次 rename） |
+| `attachments/` | 记账凭证图片（按 `YYYY/MM/` 分层，库里只存相对路径） |
+| `attachments.bak/` | 上一次成功还原前的附件目录 |
+| `attachments.bak.<run_id>/` | 还原切换期间的本次唯一附件备份 |
+| `attachments.restore.tmp/` | 还原临时附件目录（同卷，最后一次 rename） |
+| `moneybook_attachments/` | M1 及更早版本的附件目录名；启动时自动改名迁入 `attachments/`，两份都在时读取会回退旧目录 |
 | `.restore-in-progress` | 还原 marker（`marker_version=2` / run_id / phase / db_renamed / att_renamed / 本事务路径）；兼容 5ebce89 旧 marker（无 run_id/flags，按稳定 `.bak` 回滚） |
 | `*.restore-failed.<run_id>` | 恢复时被替换下来的新附件目录（保留待查，不静默删） |
 | `moneybook-backup-YYYYMMDD-HHMM.zip` | `db.backup_to()` 缺省备份名 |
@@ -153,7 +154,7 @@ moneybook/
 ### 7.1 Schema 版本与迁移
 
 数据库版本记录在 `PRAGMA user_version`：v1 = M0 之前的骨架库（未写版本号），v2 = M1 基建，
-v3 = 当前版本（分类唯一约束修正）。
+v3 = 分类唯一约束修正，v4 = 当前版本（分类软删除 + 账户索引）。
 `db.init_db()` 启动时先用**只读连接**读 `user_version`：高于程序支持版本立即抛错、零写入；
 随后建表、写入空库预设分类，最后进入 `db_migrations.run()`：
 
@@ -168,11 +169,16 @@ SQLite 无法直接修改约束，迁移在事务内重建表（复制全部行�
 覆盖路径：新库直接 14 条；v1/v2 旧库升级后补回缺失的默认项（含收入「其他」）达到 14 条；
 自定义分类保留且 id 不变。
 
+v4 迁移（`_migrate_v3_to_v4`）：`ledger_category.is_active INTEGER NOT NULL DEFAULT 1`（软删除；
+`ledger.category` 存的是分类名快照，删/改分类都不改写历史记录）+ `idx_ledger_account`
+（账户/支付方式自动补全按 account 分组统计）。新库由 `create_all()` 直接带 `is_active`。
+
 ### 7.2 备份
 
 `db.backup_to(dest=None)`：先 `wal_checkpoint(TRUNCATE)` 并断言无 `-wal` 残留，再用 SQLite
-在线备份 API 生成一致快照，连同 `moneybook_attachments/` 打成 zip（含 `manifest.json`，
-`app_id=com.moneybook.desktop`）。`dest` 缺省为数据目录 `moneybook-backup-YYYYMMDD-HHMM.zip`；
+在线备份 API 生成一致快照，连同 `attachments/` 打成 zip（含 `manifest.json`，
+`app_id=com.moneybook.desktop`；包内附件成员名仍为 `moneybook_attachments/`，兼容旧备份）。
+`dest` 缺省为数据目录 `moneybook-backup-YYYYMMDD-HHMM.zip`；
 `dest` 不允许等于或位于附件目录内。备份与还原互斥，第二个操作直接拒绝。
 
 > WAL：`db.conn()` / `db.get_conn()` **先**无条件拒绝共享/UNC 路径，再设置 `PRAGMA
@@ -208,7 +214,26 @@ SQLite 无法直接修改约束，迁移在事务内重建表（复制全部行�
 
 > 范围说明：**M1 只交付数据层（迁移 + 备份/还原服务）**，备份/还原 UI 入口另立任务。
 
-### 7.5 Windows 真机验收命令（需 Windows 真机确认）
+### 7.5 记账数据层（M2）
+
+`pages/` 的视觉布局等《M2-UI设计.md》交付后再改；M2 先交付数据层与业务逻辑：
+
+| 能力 | 入口 |
+| --- | --- |
+| 金额 / 日期 / 类型 / 月份校验 | `db.parse_amount`、`db.parse_date`、`db.parse_month`、`db.ValidationError` |
+| 标签归一去重、账户归一 | `db.normalize_tags`、`db.normalize_account`；新增/编辑时自动调用 |
+| 记录增删改查（含 `updated_at`） | `db.add_ledger`、`db.update_ledger`、`db.get_ledger`、`db.list_ledger(month/keyword/type_/category/tag)` |
+| 账户 / 标签自动补全数据 | `db.list_accounts(limit)`、`db.list_tags(limit)`（按使用频次降序） |
+| 凭证图片 | `services.attachments.save/resolve/delete`；库里只存相对路径，`db.delete_ledger(id, delete_file=False)` |
+| 分类增删改 + 软删除 | `db.add_category`（同名软删分类会被重新启用）、`db.rename_category`、`db.delete_category`、`db.list_categories(include_inactive=)` |
+| 月度预算 | `db.set_budget`、`db.clear_budget`、`db.get_budget`、`db.budget_status`（含 remaining / ratio / over） |
+| 分类占比 | `db.category_share(month, type_)`；`db.category_breakdown` 保留 tuple 契约 |
+| CSV 导出 | `utils.export.export_ledger_csv(dest, month=None)`（行数 = 记录数 + 1，`utf-8-sig`） |
+
+> 月份筛选由 `date LIKE 'YYYY-MM%'` 改为 `date >= 当月1日 AND date < 次月1日`，走 `idx_ledger_date`；
+> 2000 条记录下「切月（列表 + 汇总 + 占比）」实测 < 300 ms（`tests/test_m2_ledger.py::PerformanceTests`）。
+
+### 7.6 Windows 真机验收命令（需 Windows 真机确认）
 
 ```bat
 python -m venv .venv && .venv\Scripts\pip install -r requirements.txt
@@ -219,6 +244,8 @@ python -m venv .venv && .venv\Scripts\pip install -r requirements.txt
 手工项：共享/UNC 路径应被明确拒绝（映射网络盘另测）；备份到 U 盘后还原，附件与分类完整；
 还原过程中强杀进程后重启，数据应回到还原前且无 `.restore-in-progress` 残留；
 在设置页读取 `db.journal_status()`，确认降级状态可见。
+M2 手工项：记账页填 `0` / 负数 / 非数字 / 非法日期 → 出红色提示且列表不新增；
+删除带图记录（默认保留图片）、`attachments/` 下文件仍在；Win10/Win11 资源管理器打开导出 CSV 中文不乱码。
 
 ---
 
@@ -227,7 +254,7 @@ python -m venv .venv && .venv\Scripts\pip install -r requirements.txt
 | 表 | 关键字段 |
 | --- | --- |
 | `ledger` | id, date, amount, type, category, account, tags, note, attachment, created_at, updated_at |
-| `ledger_category` | id, name, type（expense/income）, is_default；`UNIQUE(name, type)`，收支各有「其他」 |
+| `ledger_category` | id, name, type（expense/income）, is_default, is_active（v4 软删除）；`UNIQUE(name, type)`，收支各有「其他」 |
 | `ledger_budget` | month（主键）、amount |
 | `inventory` | id, name, quantity, unit, location, low_stock, note, created_at |
 | `inventory_log` | 库存变动流水（外键级联删除） |
@@ -237,7 +264,8 @@ python -m venv .venv && .venv\Scripts\pip install -r requirements.txt
 | `setting` | key / value 键值对 |
 | `panel_target` | id, path, label, sort（小窗常用目标文件夹） |
 
-v2 新增索引：`idx_ledger_date`、`idx_ledger_month_type`、`idx_inventory_log_item`、`idx_loan_item`、`idx_secret_title`。
+v2 新增索引：`idx_ledger_date`、`idx_ledger_month_type`、`idx_inventory_log_item`、`idx_loan_item`、`idx_secret_title`；
+v4 追加 `idx_ledger_account`。
 
 默认分类（学生向）：
 
@@ -254,7 +282,8 @@ v2 新增索引：`idx_ledger_date`、`idx_ledger_month_type`、`idx_inventory_l
 以下项目在骨架代码中已写但需在 Windows 真机运行后确认或补齐：
 
 1. **密码本自动锁定定时器** —— `AUTO_LOCK_SEC` 常量已定义，闲置 5 分钟自动锁的回调尚未接线
-2. **分类自定义增删 / 预算设置 UI** —— 数据层已就绪，界面目前只展示汇总
+2. **分类自定义增删 / 预算设置 / 凭证图片 / 分类占比 / CSV 导出按钮 UI** —— 数据层已就绪（M2），
+   页面视觉与交互等《M2-UI设计.md》定稿后接入；当前记账页只接了金额/日期校验与错误提示
 3. **小窗文件拖入（on_drop）** —— 目前以 `on_hover` 占位，需按实际 Flet 版本补上拖拽事件
 4. **小窗吸附屏幕边缘** —— `_snap_edge()` 已实现，尚未接入拖动回调
 5. **剪贴板文本历史** —— 次要功能，尚未细化
@@ -270,7 +299,7 @@ v2 新增索引：`idx_ledger_date`、`idx_ledger_month_type`、`idx_inventory_l
 在项目目录打开 cmd，直接 `python main.py` 看报错。常见原因是缺依赖，执行 `pip install -r requirements.txt`。
 
 **Q：数据存在哪？要不要备份？**
-开发态在项目目录的 `moneybook.db`，打包态在 `%LOCALAPPDATA%\MoneyBook\moneybook.db`（见第 7 节）。建议定期备份该目录（含 `moneybook_attachments/`）。
+开发态在项目目录的 `moneybook.db`，打包态在 `%LOCALAPPDATA%\MoneyBook\moneybook.db`（见第 7 节）。建议定期备份该目录（含 `attachments/`）。
 
 **Q：忘记主密码怎么办？**
 **没有任何办法**恢复。这是设计使然，不是 bug。

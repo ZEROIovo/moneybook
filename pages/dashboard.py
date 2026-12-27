@@ -43,7 +43,7 @@ def build(page: ft.Page):
     inc = summary["income"]
     exp = summary["expense"]
     remain = summary["balance"]
-    budget = db.get_budget(m)
+    status = db.budget_status(m)            # 预算/已用/占比/是否超支统一由数据层算
     low = db.low_stock_items()
 
     # 生活费余额卡片
@@ -56,9 +56,10 @@ def build(page: ft.Page):
     cards = [balance_card]
 
     # 预算进度
+    budget = status["budget"]
     if budget and budget > 0:
-        ratio = min(exp / budget, 1.0)
-        over = exp > budget
+        ratio = min(status["ratio"], 1.0)
+        over = status["over"]
         cards.append(
             ft.Container(
                 width=260, padding=20, border_radius=14,
@@ -69,7 +70,7 @@ def build(page: ft.Page):
                         ft.Text(f"¥{exp:.2f} / ¥{budget:.2f}", size=16,
                                 weight=ft.FontWeight.BOLD),
                         ft.ProgressBar(value=ratio, color=ft.colors.RED if over else ft.colors.PRIMARY),
-                        ft.Text("已超支 ⚠" if over else f"还剩 ¥{budget - exp:.2f}",
+                        ft.Text("已超支 ⚠" if over else f"还剩 ¥{status['remaining']:.2f}",
                                 size=12, color=ft.colors.RED if over else ft.colors.ON_SURFACE_VARIANT),
                     ],
                     spacing=6,
