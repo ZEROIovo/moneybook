@@ -26,7 +26,7 @@
 - **操作系统**：Windows 10 / 11（64 位）
 - **Python**：3.10 及以上（开发验证用 3.12）
 - **依赖**（见 `requirements.txt`）：
-  - `flet>=0.21.0`
+  - `flet==0.24.1`（锁定版本：0.21.2 没有 `page.window`；1.1.x 移除 `ft.app` / `ft.colors` / `ElevatedButton` / `Page.set_clipboard`，装到就起不来；0.24.1 是当前骨架零改动可运行的版本）
   - `cryptography>=42.0.0`
 
 > 小窗的「选择文件夹」功能依赖 Python 自带的 `tkinter`，Windows 官方安装包默认自带，无需额外安装。
@@ -50,15 +50,20 @@ pip install -r requirements.txt
 python main.py
 ```
 
-首次启动会自动在程序目录下创建数据库 `moneybook.db`，并写入默认分类与默认设置，无需任何手工配置。
+首次启动会自动建好数据库与附件目录，并写入默认分类与默认设置，无需任何手工配置。
+数据放在哪参见「7. 数据文件位置」：开发态在项目目录，打包态在用户应用数据目录。
 
 ### 3.3 打包成 exe（可选）
 
 ```bat
-pyinstaller -F -w -n MoneyBook main.py --add-data "pages;pages"
+pyinstaller -F -w -n MoneyBook main.py
 ```
 
-打包后的 `MoneyBook.exe` 与 `moneybook.db` 放在同一目录即可双击运行。
+说明：
+
+- `pages/` 是普通的 Python 包，PyInstaller 会随 `import` 自动收集，无需 `--add-data`。
+- `-F` 单文件模式下，exe 运行时会把自身解压到 `%TEMP%\_MEIxxxx`，**该目录在进程退出时被删除**，所以数据库与附件不能放在那里。打包态代码会把数据写到用户应用数据目录 `%LOCALAPPDATA%\MoneyBook`（见第 7 节），因此重新打包、覆盖 exe 都不会丢数据。
+- exe 可以放在任意目录，**不需要**把 `moneybook.db` 复制到 exe 旁边；升级程序也无需搬动数据。
 
 ---
 
@@ -119,10 +124,22 @@ moneybook/
 
 ## 7. 数据文件位置
 
-| 文件 | 说明 |
+数据目录由 `db.DATA_DIR` 决定，随运行形态切换：
+
+| 运行形态 | 数据目录 |
 | --- | --- |
-| `moneybook.db` | 全部业务数据（SQLite，WAL 模式） |
+| 开发态（`python main.py`） | 项目目录（`db.BASE_DIR`） |
+| 打包态（`MoneyBook.exe`） | `%LOCALAPPDATA%\MoneyBook`；非 Windows 为 `$XDG_DATA_HOME/MoneyBook`（缺省 `~/.local/share/MoneyBook`） |
+
+| 文件 / 目录 | 说明 |
+| --- | --- |
+| `moneybook.db` | 全部业务数据（SQLite，**未启用 WAL**，使用默认回滚日志 `journal_mode=delete`） |
 | `moneybook.db.bak` | 恢复数据库时的自动备份 |
+| `moneybook_attachments/` | 记账凭证图片（库里只存相对路径） |
+
+> 打包态不能把数据放 exe 目录：`-F` 单文件模式运行时解压在 `%TEMP%\_MEIxxxx`，退出即删。
+
+> 为什么没有开 WAL：`db.get_conn()` 没有设置 `PRAGMA journal_mode`，实测为 `delete`；而 `backup_to()` / `restore_from()` 是直接复制主库文件，若启用 WAL 还需一并处理 `-wal` / `-shm` 的 checkpoint 与清理，属于数据层改动，留待后续里程碑，本文档按现状描述。
 
 数据库备份/恢复由 `db.backup_to(dest)` / `db.restore_from(src)` 提供，
 恢复前会自动把当前库备份为 `.bak`，避免误操作丢数据。
@@ -134,13 +151,13 @@ moneybook/
 | 表 | 关键字段 |
 | --- | --- |
 | `ledger` | id, date, amount, type, category, account, tags, note, attachment, created_at |
-| `ledger_category` | 分类名、所属类型（支出/收入）、排序 |
+| `ledger_category` | id, name, type（expense/income）, is_default（无排序字段，按 id 排序） |
 | `ledger_budget` | month（主键）、amount |
-| `inventory` | id, name, quantity, unit, location, low_stock, note |
+| `inventory` | id, name, quantity, unit, location, low_stock, note, created_at |
 | `inventory_log` | 库存变动流水（外键级联删除） |
 | `loan` | item_id, borrower, loan_date, due_date, returned, return_date, note |
-| `bookmark` | id, title, url, note, created_at |
-| `secret` | id, name, username, password(BLOB 密文), totp, note |
+| `bookmark` | id, title, url, description, icon, tags, created_at |
+| `secret` | id, title, username, password(BLOB 密文), url, note, totp, created_at |
 | `setting` | key / value 键值对 |
 
 默认分类（学生向）：
@@ -158,8 +175,7 @@ moneybook/
 2. **分类自定义增删 / 预算设置 UI** —— 数据层已就绪，界面目前只展示汇总
 3. **小窗文件拖入（on_drop）** —— 目前以 `on_hover` 占位，需按实际 Flet 版本补上拖拽事件
 4. **小窗吸附屏幕边缘** —— `_snap_edge()` 已实现，尚未接入拖动回调
-5. **`db.month_summary()` 返回值形态** —— dashboard 按 `(inc, exp)` 解包，首次运行需校验
-6. **剪贴板文本历史** —— 次要功能，尚未细化
+5. **剪贴板文本历史** —— 次要功能，尚未细化
 
 ---
 
@@ -169,7 +185,7 @@ moneybook/
 在项目目录打开 cmd，直接 `python main.py` 看报错。常见原因是缺依赖，执行 `pip install -r requirements.txt`。
 
 **Q：数据存在哪？要不要备份？**
-存程序目录下的 `moneybook.db`。建议定期用界面里的「备份」导出到网盘或 U 盘。
+开发态在项目目录的 `moneybook.db`，打包态在 `%LOCALAPPDATA%\MoneyBook\moneybook.db`（见第 7 节）。建议定期备份该目录（含 `moneybook_attachments/`）。
 
 **Q：忘记主密码怎么办？**
 **没有任何办法**恢复。这是设计使然，不是 bug。

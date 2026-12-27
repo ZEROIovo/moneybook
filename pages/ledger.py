@@ -53,8 +53,10 @@ def build(page: ft.Page):
 
     def refresh():
         m = state["month"]
-        inc, exp = db.month_summary(m)
-        summary_text.value = f"收入 ¥{inc:.2f} · 支出 ¥{exp:.2f} · 结余 ¥{inc - exp:.2f}"
+        summary = db.month_summary(m)       # {"income", "expense", "balance"}
+        inc = summary["income"]
+        exp = summary["expense"]
+        summary_text.value = f"收入 ¥{inc:.2f} · 支出 ¥{exp:.2f} · 结余 ¥{summary['balance']:.2f}"
 
         rows = db.list_ledger(month=m)
         list_col.controls.clear()

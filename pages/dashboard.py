@@ -39,8 +39,10 @@ def _card(title, value, sub=None, color=None):
 
 def build(page: ft.Page):
     m = _month()
-    inc, exp = db.month_summary(m)          # (收入, 支出)
-    remain = inc - exp
+    summary = db.month_summary(m)           # {"income", "expense", "balance"}
+    inc = summary["income"]
+    exp = summary["expense"]
+    remain = summary["balance"]
     budget = db.get_budget(m)
     low = db.low_stock_items()
 
