@@ -8,21 +8,53 @@ db.py — MoneyBook 数据库层（SQLite）
 
 设计原则：
   - 所有表都在 `init_db()` 里用 CREATE TABLE IF NOT EXISTS 建好
-  - 数据库文件放在程序目录下的 moneybook.db
+  - 数据库文件放「用户可写、退出后仍存在」的目录（见 DATA_DIR）：
+    开发态 = 项目目录；打包态 = 用户应用数据目录
   - 凭证图片只存「相对路径」，图片文件放 moneybook_attachments/
 """
 
 import os
 import sqlite3
+import sys
 from datetime import datetime, date
 
 # ---------------------------------------------------------------
 # 路径常量
 # ---------------------------------------------------------------
 
+APP_NAME = "MoneyBook"
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "moneybook.db")
-ATTACHMENTS_DIR = os.path.join(BASE_DIR, "moneybook_attachments")
+
+
+def _app_data_dir():
+    """用户应用数据目录（Windows: %LOCALAPPDATA%\\MoneyBook）。"""
+    if os.name == "nt":
+        base = (os.environ.get("LOCALAPPDATA")
+                or os.environ.get("APPDATA")
+                or os.path.expanduser("~"))
+    else:
+        base = (os.environ.get("XDG_DATA_HOME")
+                or os.path.join(os.path.expanduser("~"), ".local", "share"))
+    return os.path.join(base, APP_NAME)
+
+
+def _resolve_data_dir():
+    """决定数据目录：打包态用应用数据目录，开发态沿用项目目录。
+
+    PyInstaller `-F` 单文件运行时，__file__ 位于 %TEMP%\\_MEIxxxx，
+    该目录在进程退出时被删除 —— 数据放那里等于丢数据，因此打包态
+    固定写到用户应用数据目录；开发态（python main.py）保持项目目录，
+    兼容已有的本地库。
+    """
+    if getattr(sys, "frozen", False):
+        return _app_data_dir()
+    return BASE_DIR
+
+
+DATA_DIR = _resolve_data_dir()
+DB_PATH = os.path.join(DATA_DIR, "moneybook.db")
+ATTACHMENTS_DIR = os.path.join(DATA_DIR, "moneybook_attachments")
 
 
 # ---------------------------------------------------------------
@@ -39,6 +71,7 @@ def get_conn():
 
 def init_db():
     """建库建表 —— 程序启动时调用一次即可（幂等）。"""
+    os.makedirs(DATA_DIR, exist_ok=True)
     os.makedirs(ATTACHMENTS_DIR, exist_ok=True)
     conn = get_conn()
     c = conn.cursor()
