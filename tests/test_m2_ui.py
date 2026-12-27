@@ -448,13 +448,16 @@ class ChartInteractionTests(unittest.TestCase):
                 cy + math.sin(math.radians(angle)) * distance)
 
     def test_interaction_parameters_match_spec(self):
-        self.assertTrue(6 <= charts.HOVER_GROW <= 8)
-        self.assertTrue(0.06 <= charts.HOVER_LIGHTEN <= 0.08)
-        self.assertAlmostEqual(charts.HOVER_OTHER_ALPHA, 0.70)
-        self.assertTrue(3 <= charts.PRESS_SHRINK <= 4)
-        self.assertAlmostEqual(charts.PRESS_DARKEN, 0.08)
-        self.assertTrue(160 <= charts.HOVER_MS <= 200)
-        self.assertEqual(charts.RELEASE_MS, 280)
+        self.assertTrue(5.5 <= charts.HOVER_GROW <= 6.5)
+        self.assertTrue(0.05 <= charts.HOVER_LIGHTEN <= 0.07)
+        self.assertGreaterEqual(charts.HOVER_OTHER_ALPHA, 0.70)
+        self.assertTrue(2.5 <= charts.PRESS_SHRINK <= 3.5)
+        self.assertTrue(0.05 <= charts.PRESS_DARKEN <= 0.07)
+        self.assertTrue(220 <= charts.HOVER_MS <= 300)
+        self.assertTrue(130 <= charts.PRESS_DOWN_MS <= 190)
+        self.assertTrue(400 <= charts.RELEASE_MS <= 500)
+        self.assertTrue(70 <= charts.CENTER_FADE_OUT_MS <= 120)
+        self.assertTrue(140 <= charts.CENTER_FADE_IN_MS <= 200)
 
     def test_section_at_point_maps_quadrants(self):
         for index, angle in ((0, -45), (1, 45), (2, 135), (3, 225)):
@@ -481,9 +484,31 @@ class ChartInteractionTests(unittest.TestCase):
         self.assertAlmostEqual(charts.ease_out_cubic(0), 0)
         self.assertAlmostEqual(charts.ease_out_cubic(0.5), 0.875)
         self.assertAlmostEqual(charts.ease_out_cubic(1), 1)
+        self.assertAlmostEqual(charts.ease_in_out_cubic(0), 0)
+        self.assertAlmostEqual(charts.ease_in_out_cubic(0.5), 0.5)
+        self.assertAlmostEqual(charts.ease_in_out_cubic(1), 1)
+        self.assertLess(charts.ease_in_out_cubic(0.25),
+                        charts.ease_out_cubic(0.25))     # 起手更缓
         self.assertAlmostEqual(charts.ease_out_back(0), 0)
         self.assertAlmostEqual(charts.ease_out_back(1), 1)
-        self.assertGreater(charts.ease_out_back(0.8), 1)   # 回弹
+        peak = max(charts.ease_out_back(i / 100) for i in range(101))
+        self.assertGreater(peak, 1.0)                     # 保留回弹
+        self.assertLess(peak, 1.06)                       # 回弹幅度收敛
+
+    def test_center_label_alpha_is_applied(self):
+        shapes = charts._donut_shapes(
+            self.rows, sum(r["amount"] for r in self.rows), self.skin, 440,
+            label_index=0, center_alpha=0.5)
+        texts = [s for s in shapes if isinstance(s, charts.cv.Text)]
+        category = [s for s in texts if s.text == "A"]
+        self.assertEqual(len(category), 1)
+        self.assertTrue(category[0].style.color.startswith("#80"))
+        default = charts._donut_shapes(
+            self.rows, sum(r["amount"] for r in self.rows), self.skin, 440,
+            center_alpha=0.0)
+        default_texts = [s for s in default if isinstance(s, charts.cv.Text)]
+        self.assertTrue(all(
+            s.style.color.startswith("#00") for s in default_texts[-2:]))
 
     def test_row_hover_links_chart_sector(self):
         chart = charts.DonutChart(

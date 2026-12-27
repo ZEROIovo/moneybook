@@ -37,14 +37,17 @@ MIN_CHART_WIDTH = 200
 LINE_ALPHA = "77"
 
 # 悬停 / 按下视觉参数（2026-12-27 交互补充）
-HOVER_GROW = 7.0            # 悬停扇区外半径 +7px
-HOVER_LIGHTEN = 0.07        # 悬停颜色提亮 7%
-HOVER_OTHER_ALPHA = 0.70    # 其他扇区 alpha
-PRESS_SHRINK = 4.0          # 按下外半径 -4px
-PRESS_DARKEN = 0.08         # 按下颜色压暗 8%
-HOVER_MS = 180              # 悬停过渡 180ms EASE_OUT_CUBIC
-PRESS_DOWN_MS = 90
-RELEASE_MS = 280            # 松手 280ms EASE_OUT_BACK
+HOVER_GROW = 6.0            # 悬停扇区外半径 +6px
+HOVER_LIGHTEN = 0.06        # 悬停颜色提亮 6%
+HOVER_OTHER_ALPHA = 0.74    # 其他扇区 alpha（柔化对比）
+PRESS_SHRINK = 3.0          # 按下外半径 -3px
+PRESS_DARKEN = 0.06         # 按下颜色压暗 6%
+HOVER_MS = 260              # 悬停过渡 260ms EASE_IN_OUT_CUBIC
+PRESS_DOWN_MS = 160         # 按下过渡 160ms EASE_IN_OUT_CUBIC
+RELEASE_MS = 440            # 松手 440ms 柔和 EASE_OUT_BACK
+BACK_OVERSHOOT = 1.0        # 回弹系数，越小回弹越轻
+CENTER_FADE_OUT_MS = 90     # 中心标签淡出
+CENTER_FADE_IN_MS = 170     # 中心标签淡入
 
 
 # ---------------------------------------------------------------
@@ -209,8 +212,15 @@ def ease_out_cubic(t: float) -> float:
     return 1.0 - (1.0 - t) ** 3
 
 
-def ease_out_back(t: float) -> float:
-    c1 = 1.70158
+def ease_in_out_cubic(t: float) -> float:
+    """两端都缓，起手比 EASE_OUT 更柔。"""
+    if t < 0.5:
+        return 4.0 * t ** 3
+    return 1.0 - (-2.0 * t + 2.0) ** 3 / 2.0
+
+
+def ease_out_back(t: float, overshoot: float = BACK_OVERSHOOT) -> float:
+    c1 = float(overshoot)
     c3 = c1 + 1.0
     return 1.0 + c3 * (t - 1.0) ** 3 + c1 * (t - 1.0) ** 2
 
@@ -436,7 +446,8 @@ def _sector_outline(cx, cy, outer, inner, start, sweep, color):
 
 
 def _donut_shapes(rows, total, skin, width, hover_weights=None,
-                  press_weights=None, hover_index=None) -> list:
+                  press_weights=None, label_index=None,
+                  center_alpha=1.0) -> list:
     layout = layout_pie_labels(rows, width)
     cx, cy = layout["center"]
     radius, ring = layout["radius"], layout["ring"]
@@ -488,31 +499,34 @@ def _donut_shapes(rows, total, skin, width, hover_weights=None,
             label["text_width"], label["text_align"]))
 
     center_width = inner * 1.7
+    label_alpha = max(0.0, min(1.0, float(center_alpha)))
+    label_text = with_opacity(skin.text, label_alpha)
+    label_text2 = with_opacity(skin.text2, label_alpha)
     hover_row = None
-    if hover_index is not None and 0 <= hover_index < count:
-        hover_row = rows[hover_index]
+    if label_index is not None and 0 <= label_index < count:
+        hover_row = rows[label_index]
     if hover_row is None:
         shapes.append(_text_shape(
             cx - center_width / 2, cy - 22,
-            i18n.t("chart.month_expense", "本月支出"), 10, skin.text2,
+            i18n.t("chart.month_expense", "本月支出"), 10, label_text2,
             center_width, ft.TextAlign.CENTER, ellipsis=False))
         shapes.append(_text_shape(
             cx - center_width / 2, cy - 4,
-            format_money(total), 16, skin.text, center_width,
+            format_money(total), 16, label_text, center_width,
             ft.TextAlign.CENTER, weight=ft.FontWeight.W_600))
     else:
         shapes.append(_text_shape(
             cx - center_width / 2, cy - 36,
-            hover_row["category"], 10, skin.text2,
+            hover_row["category"], 10, label_text2,
             center_width, ft.TextAlign.CENTER))
         shapes.append(_text_shape(
             cx - center_width / 2, cy - 16,
-            format_money(hover_row["amount"]), 15, skin.text, center_width,
+            format_money(hover_row["amount"]), 15, label_text, center_width,
             ft.TextAlign.CENTER, weight=ft.FontWeight.W_600))
         shapes.append(_text_shape(
             cx - center_width / 2, cy + 10,
             i18n.t("chart.center.pct", "占比 {pct}").format(
-                pct=hover_row["pct_text"]), 10, skin.text2,
+                pct=hover_row["pct_text"]), 10, label_text2,
             center_width, ft.TextAlign.CENTER, ellipsis=False))
     return shapes
 
@@ -530,10 +544,13 @@ class DonutChart:
         self._hover_index = None
         self._hover_source = None
         self._press_index = None
+        self._label_index = None
+        self._center_alpha = 1.0
         self._hover_weights = [0.0 for _ in rows]
         self._press_weights = [0.0 for _ in rows]
         self._hover_gen = 0
         self._press_gen = 0
+        self._label_gen = 0
 
         self.canvas = cv.Canvas(
             shapes=_donut_shapes(rows, total, skin, self.width),
@@ -557,7 +574,8 @@ class DonutChart:
     def _redraw(self):
         self.canvas.shapes = _donut_shapes(
             self.rows, self.total, self.skin, self.width,
-            self._hover_weights, self._press_weights, self._hover_index)
+            self._hover_weights, self._press_weights,
+            self._label_index, self._center_alpha)
         try:
             self.canvas.update()
         except Exception:                        # 未挂载/页面已关闭
@@ -594,7 +612,7 @@ class DonutChart:
         self._press_index = index
         self._start_anim(
             "press", [1.0 if i == index else 0.0 for i in range(len(self.rows))],
-            PRESS_DOWN_MS, ease_out_cubic)
+            PRESS_DOWN_MS, ease_in_out_cubic)
 
     def _on_tap_up(self, e):
         self._release_press()
@@ -614,8 +632,8 @@ class DonutChart:
         self._hover_index = index
         self._hover_source = source if index is not None else None
         targets = [1.0 if i == index else 0.0 for i in range(len(self.rows))]
-        self._redraw()                            # 中心标签立即联动
-        self._start_anim("hover", targets, HOVER_MS, ease_out_cubic)
+        self._start_label_fade(index)
+        self._start_anim("hover", targets, HOVER_MS, ease_in_out_cubic)
 
     def _clear_hover(self, source):
         if source is not None and self._hover_source != source:
@@ -658,6 +676,63 @@ class DonutChart:
             self._hover_weights = list(values)
         else:
             self._press_weights = list(values)
+
+    def _start_label_fade(self, index):
+        if index == self._label_index and self._center_alpha >= 0.999:
+            return
+        self._label_gen += 1
+        generation = self._label_gen
+        if not self.page or not hasattr(self.page, "run_task"):
+            self._label_index = index
+            self._center_alpha = 1.0
+            self._redraw()
+            return
+        try:
+            self.page.run_task(
+                self._label_loop, generation, index, self._center_alpha)
+        except Exception:                        # 页面关闭或任务不可用
+            self._label_index = index
+            self._center_alpha = 1.0
+            self._redraw()
+
+    async def _label_loop(self, generation, target, start_alpha):
+        """旧标签淡出 → 换文案 → 新标签淡入。"""
+        if generation != self._label_gen:
+            return
+        alpha = max(0.0, min(1.0, start_alpha))
+        if target != self._label_index and alpha > 0.01:
+            begin = time.perf_counter()
+            while True:
+                if generation != self._label_gen:
+                    return
+                progress = min(
+                    1.0, (time.perf_counter() - begin) * 1000.0 / CENTER_FADE_OUT_MS)
+                self._center_alpha = alpha * (1.0 - ease_in_out_cubic(progress))
+                self._redraw()
+                if progress >= 1.0:
+                    break
+                await asyncio.sleep(0.016)
+        if generation != self._label_gen:
+            return
+        self._center_alpha = 0.0
+        self._label_index = target
+        self._redraw()
+
+        begin = time.perf_counter()
+        while True:
+            if generation != self._label_gen:
+                return
+            progress = min(
+                1.0, (time.perf_counter() - begin) * 1000.0 / CENTER_FADE_IN_MS)
+            self._center_alpha = ease_in_out_cubic(progress)
+            self._redraw()
+            if progress >= 1.0:
+                break
+            await asyncio.sleep(0.016)
+        if generation == self._label_gen:
+            self._center_alpha = 1.0
+            self._label_index = target
+            self._redraw()
 
     async def _anim_loop(self, kind, generation, start, targets, duration, easing):
         begin = time.perf_counter()
