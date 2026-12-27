@@ -1,0 +1,68 @@
+MoneyBook 第三方组件与许可声明（THIRD_PARTY_NOTICES）
+=====================================================
+
+适用范围：MoneyBook.exe（Flet 主程序）与 MoneyBookPanels.exe（PySide6 小窗宿主）两个
+PyInstaller onedir 产物。本文件随安装目录一起分发，请勿删除。
+
+本产品为本地离线应用，不含任何联网上报；所有数据保存在用户本机
+%APPDATA%\MoneyBook\ 目录下。
+
+--------------------------------------------------------------------------------
+1. PySide6 / Qt（小窗宿主，LGPLv3）
+--------------------------------------------------------------------------------
+组件：PySide6-Essentials 6.8.1（含 Qt 6.8.1 的 QtCore / QtGui / QtWidgets 等基础模块）
+许可：GNU Lesser General Public License v3（LGPLv3），全文见 LICENSES/LGPL-3.0.txt；
+      LGPLv3 以 GNU GPL v3 为基础，全文见 LICENSES/GPL-3.0.txt。
+版权：Copyright (C) 2016 The Qt Company Ltd.；Copyright (C) 2020 The Qt Company Ltd.
+      以及 Qt 各贡献者。PySide6 由 The Qt Company 提供。
+
+合规说明：
+  a) 本产品以**动态链接**方式使用 Qt 库（.dll 形式随包分发于小窗宿主目录内），
+     未修改 Qt / PySide6 的任何源代码，未静态链接；
+  b) 用户有权为调试或替换 Qt 库而替换产物目录中的 Qt DLL；替换后若与本产品不兼容，
+     由用户自行承担，本产品不因此拒绝运行；
+  c) Qt / PySide6 的完整源代码可从官方获取：
+     https://download.qt.io/official_releases/QtForPython/
+     https://code.qt.io/cgit/pyside/pyside-setup.git/
+     如需与本产品所用版本完全对应的源码副本，可联系发布者索取（LGPLv3 §6 要求）；
+  d) 本产品未使用 Qt WebEngine、Qt Qml/Quick、Qt Multimedia 等模块（已在打包时排除）。
+
+--------------------------------------------------------------------------------
+2. Flet（主程序 UI，Apache License 2.0）
+--------------------------------------------------------------------------------
+组件：flet / flet-core / flet-runtime 0.24.1（内含 Flutter 桌面客户端）
+许可：Apache License, Version 2.0 — https://www.apache.org/licenses/LICENSE-2.0
+版权：Copyright (c) 2022 Appveyor Systems Inc.
+Flutter 客户端自带其依赖（Skia / Dart 运行时等）的许可清单，随 flet 包一起分发于
+产物目录的 flet/ 子目录内，请以其随附文件为准。
+
+--------------------------------------------------------------------------------
+3. cryptography（密码本加解密，Apache-2.0 / BSD-3-Clause）
+--------------------------------------------------------------------------------
+组件：cryptography 49.0.0
+许可：Apache License 2.0 与 BSD 3-Clause（双许可）
+版权：Copyright (c) Individual contributors, The Python Cryptographic Authority
+说明：仅调用 AESGCM（AES-256-GCM）与标准库 hashlib.pbkdf2_hmac，无网络能力。
+
+--------------------------------------------------------------------------------
+4. Python 运行时（PSF License）
+--------------------------------------------------------------------------------
+组件：CPython 3.x
+许可：Python Software Foundation License Version 2 —
+      https://docs.python.org/3/license.html
+Copyright (c) 2001-2025 Python Software Foundation. All rights reserved.
+
+--------------------------------------------------------------------------------
+5. 其他随包依赖
+--------------------------------------------------------------------------------
+主程序还打包了 flet 的传递依赖（httpx / anyio / starlette / uvicorn / pydantic /
+watchdog / qrcode 等），均为 MIT / BSD / Apache-2.0 许可，其许可文本可在各自
+发行包的 dist-info 中查阅。若需完整清单，执行：
+
+    python -m pip list --format=freeze
+    python -m pip download --no-deps -d ./licenses_dump <包名>
+
+--------------------------------------------------------------------------------
+问题反馈
+--------------------------------------------------------------------------------
+如对本声明或 LGPL 合规方式有疑问，请通过项目仓库 ZEROIovo/moneybook 提 Issue。

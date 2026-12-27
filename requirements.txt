@@ -1,2 +1,7 @@
+# —— 主程序（Flet 单窗口）：0.24.1 是当前骨架零改动可运行的最后稳定版本（ADR-001 / 10.1）——
 flet==0.24.1
-cryptography>=42.0.0
+# —— 加密：只用 AESGCM，KDF 走标准库 hashlib.pbkdf2_hmac（ADR-004）——
+cryptography>=42.0.0,<50
+# —— 小窗宿主（PySide6 / Qt Widgets 独立进程，ADR-011）：6.8.1 为 M0 锁定版本，
+#    只含 QtCore/Gui/Widgets 等基础模块，不含 WebEngine，是体积最小的官方子集包 ——
+PySide6-Essentials==6.8.1
