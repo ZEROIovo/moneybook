@@ -2,7 +2,7 @@
 utils/export.py — 数据导出 / 备份辅助
 
   - export_csv()：把记账记录导出 CSV（其他模块可按需扩展）
-  - backup_db()：整库备份到指定路径（调用 db.backup_to）
+  - backup_db()：整库 + 附件打包备份到指定 zip（调用 db.backup_to）
 """
 
 import csv

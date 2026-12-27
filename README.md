@@ -133,16 +133,28 @@ moneybook/
 
 | 文件 / 目录 | 说明 |
 | --- | --- |
-| `moneybook.db` | 全部业务数据（SQLite，**未启用 WAL**，使用默认回滚日志 `journal_mode=delete`） |
-| `moneybook.db.bak` | 恢复数据库时的自动备份 |
+| `moneybook.db` | 全部业务数据（SQLite，已启用 WAL） |
+| `moneybook.db-wal` / `-shm` | WAL 日志（正常运行时存在，随连接关闭自动清理，**不要手删**） |
+| `moneybook.db.bak` | 还原前对当前库的在线快照（最近一次） |
+| `moneybook.db.migrate-v1.bak` | 从 v1 升到 v2 前的自动快照 |
 | `moneybook_attachments/` | 记账凭证图片（库里只存相对路径） |
+| `moneybook_attachments.bak/` | 还原时旧附件目录的备份 |
 
 > 打包态不能把数据放 exe 目录：`-F` 单文件模式运行时解压在 `%TEMP%\_MEIxxxx`，退出即删。
+> 测试/调试可用环境变量 `MONEYBOOK_DATA_DIR` 指向临时目录。
 
-> 为什么没有开 WAL：`db.get_conn()` 没有设置 `PRAGMA journal_mode`，实测为 `delete`；而 `backup_to()` / `restore_from()` 是直接复制主库文件，若启用 WAL 还需一并处理 `-wal` / `-shm` 的 checkpoint 与清理，属于数据层改动，留待后续里程碑，本文档按现状描述。
+> WAL 与备份：`db.get_conn()` / `db.conn()` 统一设置 `PRAGMA journal_mode=WAL`、`busy_timeout=5000`，
+> 因此备份不能再直接复制主库文件。`db.backup_to(zip)` 用 SQLite 在线备份 API 生成一致快照，
+> 连同 `moneybook_attachments/` 打成 zip（含 `manifest.json`）；`db.restore_from(zip)` 校验
+> `integrity_check` 与 `user_version` 后，先快照当前库、再用 backup API 写回并整体替换附件目录。
+> 还原也兼容旧版裸 `.db` 备份（只还原库，不动附件）。
 
-数据库备份/恢复由 `db.backup_to(dest)` / `db.restore_from(src)` 提供，
-恢复前会自动把当前库备份为 `.bak`，避免误操作丢数据。
+### 7.1 Schema 版本与迁移
+
+数据库版本记录在 `PRAGMA user_version`：v1 = M0 之前的骨架库（未写版本号），v2 = 当前版本。
+`db.init_db()` 每次启动依次执行「建表 → 补列（`ensure_columns`）→ 版本迁移（`db_migrations.run`）」；
+升级前自动在线快照到 `moneybook.db.migrate-v<旧版本>.bak`，迁移失败回滚并还原快照，重复启动幂等。
+程序拒绝打开 `user_version` 高于自身的库（防降级）。
 
 ---
 
@@ -150,20 +162,27 @@ moneybook/
 
 | 表 | 关键字段 |
 | --- | --- |
-| `ledger` | id, date, amount, type, category, account, tags, note, attachment, created_at |
+| `ledger` | id, date, amount, type, category, account, tags, note, attachment, created_at, updated_at |
 | `ledger_category` | id, name, type（expense/income）, is_default（无排序字段，按 id 排序） |
 | `ledger_budget` | month（主键）、amount |
 | `inventory` | id, name, quantity, unit, location, low_stock, note, created_at |
 | `inventory_log` | 库存变动流水（外键级联删除） |
 | `loan` | item_id, borrower, loan_date, due_date, returned, return_date, note |
 | `bookmark` | id, title, url, description, icon, tags, created_at |
-| `secret` | id, title, username, password(BLOB 密文), url, note, totp, created_at |
+| `secret` | id, title, username, password(BLOB 密文), url, note, totp, created_at, enc_version |
 | `setting` | key / value 键值对 |
+| `panel_target` | id, path, label, sort（小窗常用目标文件夹） |
+
+v2 新增索引：`idx_ledger_date`、`idx_ledger_month_type`、`idx_inventory_log_item`、`idx_loan_item`、`idx_secret_title`。
 
 默认分类（学生向）：
 
 - **支出**：餐饮、交通、购物、文具、娱乐、学习、话费、日用、其他
 - **收入**：生活费、兼职、奖学金、红包、其他
+
+> 已知缺陷：`ledger_category.name` 是全局 `UNIQUE`，收入侧「其他」与支出侧重名，`INSERT OR IGNORE`
+> 会静默丢弃 → 新库实际只有 13 条（支出 9 / 收入 4）。修复需把唯一约束改为 `(name, type)` 并重建表，
+> 属于 schema 变更，待产品确认后在后续迁移版本处理。
 
 ---
 
