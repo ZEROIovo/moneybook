@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MoneyBook 架构方案 v1.1</title>
+<title>MoneyBook 架构方案 v1.2</title>
 <style>
 :root{
   --bg:#ffffff; --fg:#1c2128; --muted:#5b6673; --line:#d8dee6; --soft:#f6f8fa;
@@ -113,6 +113,7 @@ hr.soft{border:none;border-top:1px dashed var(--line);margin:26px 0;}
   <a href="#s9">9 · 分阶段落地</a>
   <a href="#s10">10 · 验收标准</a>
   <a class="sub" href="#s10-4">10.4 小窗文件接入验收</a>
+  <a class="sub" href="#s10-5">10.5 双形态验收</a>
   <a href="#s11">11 · 附录</a>
 </nav>
 
@@ -120,12 +121,13 @@ hr.soft{border:none;border-top:1px dashed var(--line);margin:26px 0;}
 
 <header class="doc">
   <div class="kicker">MoneyBook · 架构方案 · 内部评审稿</div>
-  <h1>MoneyBook 架构方案 v1.1<br><span style="font-size:19px;font-weight:500;color:var(--muted)">从 2031 行骨架到 Windows 10/11 可发布版本</span></h1>
+  <h1>MoneyBook 架构方案 v1.2<br><span style="font-size:19px;font-weight:500;color:var(--muted)">从 2031 行骨架到 Windows 10/11 可发布版本</span></h1>
   <div class="meta">
     依据：仓库 <code>main</code> 分支提交 <code>720a060</code>（2031 行 Python）· 《需求文档.md》v1.1<br>
     覆盖模块：main.py / db.py / crypto.py / settings.py / filepanel.py / trayapi.py / pages×5 / utils×2<br>
     撰写日期：2026-12-27 · 状态：待评审 · 读者：全栈工程师、发布负责人<br>
-    <strong>v1.1 修订</strong>：产品确认小窗接收文件为"拖入 + Ctrl+V 粘贴"双通道 → 重写 <a href="#s5-2">5.2</a> 的文件接入设计，新增决策 D11、风险 R7/R8、验收 10.4
+    <strong>v1.1 修订</strong>：产品确认小窗接收文件为"拖入 + Ctrl+V 粘贴"双通道 → 重写 <a href="#s5-2">5.2</a> 的文件接入设计，新增决策 D11、风险 R7/R8、验收 10.4<br>
+    <strong>v1.2 修订</strong>：小窗形态细分"常驻型 / 资源管理器伴随型" → 新增形态建模与定位器（D12）、生命周期与跟随策略、Windows 限制与降级、流转语义、风险 R9–R12、验收 10.5
   </div>
 </header>
 
@@ -1178,7 +1180,7 @@ pyinstaller==6.11.1</code></pre>
   <h4>算法参数硬编码是最容易被忽略的定时炸弹</h4>
   <p><code>PBKDF2_ITER = 200_000</code> 写死在代码里（<a href="file:///workspace/moneybook-gl1qher6/crypto.py#L27">crypto.py:27</a>）。未来若把迭代提到 60 万，<strong>旧数据立刻全部解不开</strong>——因为解密时用的新参数。所以 v2 格式里"KDF 参数入库"不是优化，是<strong>正确性要求</strong>。这也是为什么 v2 必须排在 v3 之前完成。</p>
 </div>
-<h3 id="s5-2">5.2 悬浮小窗：形态、拖放与吸附</h3>
+<h3 id="s5-2">5.2 悬浮小窗：双形态、文件接入与定位</h3>
 
 <h4>需求与现状的根本矛盾</h4>
 
@@ -1200,19 +1202,37 @@ pyinstaller==6.11.1</code></pre>
 <h4>PanelHost 抽象与三种实现</h4>
 
 <pre><code># services/panel_service.py —— 页面/主程序只认这个接口
+class PanelMode(str, Enum):
+    PINNED = "pinned"          # 常驻型
+    COMPANION = "companion"    # 资源管理器伴随型
+
 class PanelHost(Protocol):
     def show(self) -&gt; None: ...
     def hide(self) -&gt; None: ...
     def is_visible(self) -&gt; bool: ...
     def get_pos(self) -&gt; tuple[int, int] | None: ...
     def set_pos(self, x: int, y: int) -&gt; None: ...
+    # —— 形态与定位 ——
+    def set_mode(self, mode: PanelMode, target: "WindowRef | None" = None) -&gt; None
+    def attach_to(self, target: "WindowRef") -&gt; bool    # 伴随：绑定成功返回 True
+    def detach(self) -&gt; None: ...                       # 解绑并销毁（可回落到常驻）
+    def set_follow(self, on: bool) -&gt; None: ...         # 是否跟随目标窗移动
+    def locator(self) -&gt; "Locator": ...                 # 定位器可替换，便于单测
     # —— 文件接入：两种交互统一成一个 sink ——
-    def capabilities(self) -&gt; dict            # {"drag": bool, "paste": bool}，UI 据此显示/隐藏引导
+    def capabilities(self) -&gt; dict            # {"drag": bool, "paste": bool}
     def bind_files(self, on_files: Callable[[list[str], str], None]) -&gt; None
                                               # 第二参数是来源："drop" | "paste" | "picker"
     def set_drop_zone(self, rect: tuple[int, int, int, int] | None) -&gt; None
-                                              # 原生投放窗需要跟随的屏幕矩形；None = 停用
-    def close(self) -&gt; None: ...</code></pre>
+    def close(self) -&gt; None: ...
+
+# platform_win/window_tracker.py —— 目标窗口发现与跟踪（两种形态共用）
+class WindowRef(NamedTuple):
+    hwnd: int; title: str; rect: tuple[int, int, int, int]; monitor: int
+
+class Locator(Protocol):
+    def compute(self, panel_size: tuple[int, int], target: WindowRef | None) -&gt; tuple[int, int]: ...
+    # PinnedLocator：屏幕坐标 + 吸附 + 工作区 clamp
+    # CompanionLocator：侧别 + 间距 + 三级降级（侧面 → 屏边 → 紧凑宽度）</code></pre>
 
 <table>
 <thead><tr><th style="width:15%">实现</th><th style="width:26%">能否满足需求</th><th style="width:27%">代价</th><th style="width:32%">结论</th></tr></thead>
@@ -1227,6 +1247,94 @@ class PanelHost(Protocol):
   <div class="lbl">决策 D5</div>
   <p><strong>用 <code>PanelHost</code> 接口隔离形态，M3 实施顺序为 B → A → C。</strong>先花半天做 B 的技术验证（最小例子：能否开出第二个置顶、无边框、可拖动的窗口，且与主窗共享同一 <code>AppContext</code>）；验证通过就按 B 落地，失败立即切 A 并把"桌面常驻置顶"标注为已知限制写进 README。</p>
   <p>这样做的价值：<strong>形态是一等公民的可配置项</strong>（<code>settings.panel_host = "window" | "overlay"</code>），而不是散落在 291 行代码里的隐式假设。回退成本从"重写"降到"改一个字符串"。</p>
+</div>
+
+<h4>两种产品形态：常驻型 与 资源管理器伴随型</h4>
+
+<p>产品把"悬浮小窗"进一步拆成两种使用场景。它们的<strong>生命周期、定位依据、失败模式完全不同</strong>，必须分别建模——用一个笼统的"悬浮窗"实现，最终会在"换台机器就跑到屏幕外""贴着贴着把资源管理器盖住"这类问题上反复返工。</p>
+
+<table>
+<thead><tr><th style="width:13%">维度</th><th style="width:43%">A · 常驻型</th><th style="width:44%">B · 资源管理器伴随型</th></tr></thead>
+<tbody>
+<tr><td>使用意图</td><td>随时可用的中转站：把零散文件先丢进来，回头再处理</td><td>在两个文件夹之间快速搬运：从正在看的文件夹取物，投到另一个常用目标</td></tr>
+<tr><td>出现时机</td><td>随主应用启动（按 <code>panel_enabled</code> 开关）</td><td>用户显式"伴随"某个资源管理器窗口时才创建；<strong>不随启动创建</strong>（启动时没有绑定目标）</td></tr>
+<tr><td>位置依据</td><td>屏幕工作区：记住的绝对坐标 + 屏边吸附</td><td>绑定窗口的矩形：相对定位（侧别 + 间距），并跟随其移动</td></tr>
+<tr><td>生命周期终点</td><td>应用退出</td><td>绑定窗口关闭 / 用户解除伴随 / 应用退出</td></tr>
+<tr><td>置顶</td><td>默认置顶（需求 §七），可关</td><td>默认置顶——不置顶就会随时被资源管理器盖住，等于没有伴随</td></tr>
+<tr><td>核心风险</td><td>记不住位置、跑到屏幕外、被误关后找不回来</td><td>找不到窗口、跟随抖动、遮挡资源管理器内容、焦点与粘贴互相冲突</td></tr>
+</tbody>
+</table>
+
+<h5>① 生命周期</h5>
+
+<table>
+<thead><tr><th style="width:24%">事件</th><th style="width:36%">常驻型</th><th style="width:40%">伴随型</th></tr></thead>
+<tbody>
+<tr><td>应用启动</td><td><code>panel_enabled=1</code> → 创建并显示；否则不创建</td><td>不创建；侧栏只显示"伴随资源管理器"入口</td></tr>
+<tr><td>用户开启</td><td>立即创建 + 恢复上次坐标（clamp 后）</td><td>进入"选择要伴随的窗口"状态（默认取当前前台资源管理器；失败则进入拾取模式，见 ④）</td></tr>
+<tr><td>绑定窗口最小化</td><td>—</td><td><strong>隐藏</strong>（不留在桌面上当孤儿），恢复时重新定位</td></tr>
+<tr><td>绑定窗口关闭 / 销毁</td><td>—</td><td>解绑 → 销毁窗口 → 提示"已解除伴随"；可选自动回落到常驻型</td></tr>
+<tr><td>资源管理器进程重启</td><td>—</td><td><code>IsWindow</code> 失效即解绑，<strong>不崩溃、不残留覆盖窗</strong></td></tr>
+<tr><td>主应用最小化 / 退出</td><td>跟随隐藏 / 销毁</td><td>跟随隐藏 / 销毁（连同 E2 覆盖窗与 STA 线程一起清理）</td></tr>
+<tr><td>切换形态</td><td colspan="2">复用一个 <code>PanelHost</code> 实例：先 <code>teardown()</code>（停跟随、detach 拖放、存位置），再按新形态 <code>setup()</code>。禁止两套状态并存</td></tr>
+</tbody>
+</table>
+
+<h5>② 定位策略</h5>
+
+<p>常驻型沿用 2.1 已定义的"记住坐标 + 工作区 clamp + 屏边吸附"。伴随型是<strong>相对定位</strong>：以绑定窗口的矩形为锚，按"侧别 + 间距"算出目标矩形，再 clamp 到<em>该窗口所在显示器</em>的工作区。</p>
+
+<table>
+<thead><tr><th style="width:24%">场景</th><th style="width:40%">计算</th><th style="width:36%">说明</th></tr></thead>
+<tbody>
+<tr><td>右侧有空间</td><td><code>x = exp.right + gap</code>，<code>y = exp.top</code>（可 ±偏移）</td><td>默认侧别 <code>auto</code> 优先右；高度与窗口顶部对齐，<strong>不强行等高</strong>（用户可能只想要一个窄条）</td></tr>
+<tr><td>右侧不足、左侧够</td><td>镜像到 <code>x = exp.left - gap - panel_w</code></td><td>记下本次实际侧别，下次同窗口优先沿用，避免左右跳</td></tr>
+<tr><td>两侧都不足</td><td>降级 1：贴该显示器右边缘悬浮（允许与资源管理器重叠）<br>降级 2：切到紧凑宽度（<code>COMPACT_W</code>）再试</td><td>重叠是最后的妥协，需把面板背景做不透明，避免看不清</td></tr>
+<tr><td>资源管理器最大化</td><td>屏幕上没有任何空位 → 直接走"贴屏边悬浮"</td><td>这是<strong>高频场景</strong>（多数学生把窗口最大化），必须有明确表现，不能算出负坐标</td></tr>
+<tr><td>多显示器</td><td>以 <code>MonitorFromWindow(exp)</code> 的工作区为准</td><td>绝不把面板放到另一块屏；跨屏拖动时随目标窗迁移</td></tr>
+<tr><td>DPI</td><td>全程物理像素：进程声明 <code>PER_MONITOR_AWARE_V2</code>，用 <code>DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)</code> 取可见边界</td><td>见 ④ 的两条 Windows 坑</td></tr>
+</tbody>
+</table>
+
+<h5>③ 跟随移动：怎么做，以及一个必须先解决的冲突</h5>
+
+<table>
+<thead><tr><th style="width:22%">问题</th><th style="width:40%">做法</th><th style="width:38%">理由</th></tr></thead>
+<tbody>
+<tr><td>怎么知道窗口动了</td><td>主用 <code>SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, …, WINEVENT_OUTOFCONTEXT)</code>（出线程外钩子，<strong>不注入、不碰别人进程</strong>）；兜底 120–200ms 轮询 <code>IsWindow</code> + <code>GetWindowRect</code> 比较，矩形没变就不调 <code>SetWindowPos</code></td><td>钩子是事件驱动、开销低；但拖动时事件密集，必须去抖。轮询实现简单、行为可预期，作为兜底</td></tr>
+<tr><td>去抖</td><td>60–120ms 合并一次；拖动结束后补一次精确对齐</td><td>每帧都跟会抖、会闪；合并后视觉上是"平滑贴着走"</td></tr>
+<tr><td><strong>位置只能有一个写入方</strong></td><td>跟随期间由 Win32 <code>SetWindowPos</code> 独占写位置，Flet 侧只读不写；关掉 Flet 自己会改窗口位置的操作</td><td>Flet 的 <code>page.window.left</code> 与 Win32 同时写，会出现两边互相覆盖的"抽搐"。这是最容易埋进去又最难查的 bug</td></tr>
+<tr><td><strong>可见性不能与失焦绑定</strong></td><td>隐藏条件只有：绑定窗口最小化 / 销毁、用户关闭、用户切换形态。<strong>"资源管理器失焦就隐藏"是禁止的</strong></td><td>用户 Ctrl+C 之后要切到小窗按 Ctrl+V，这一刻资源管理器必然失焦；若按失焦隐藏，小窗会在按下 Ctrl+V 前消失，<strong>粘贴通道等于永远不可用</strong></td></tr>
+<tr><td>全屏应用 / 游戏</td><td>前台窗口覆盖整屏且非 <code>CabinetWClass</code> → 自动隐藏；退出全屏后恢复</td><td>置顶窗压在全屏游戏上非常刺眼，也会破坏沉浸</td></tr>
+</tbody>
+</table>
+
+<h5>④ Windows 限制与降级方案</h5>
+
+<table>
+<thead><tr><th style="width:24%">限制</th><th style="width:34%">影响</th><th style="width:42%">降级 / 处理</th></tr></thead>
+<tbody>
+<tr><td>只能识别 Win32 资源管理器类名（<code>CabinetWClass</code> / <code>ExploreWClass</code>）</td><td>Total Commander、Directory Opus 等第三方文件管理器识别不到 → "伴随"按钮点了没反应</td><td><strong>拾取窗口模式</strong>：按住"绑定窗口"后点击目标窗口，用 <code>WindowFromPoint</code> 取 HWND，<strong>不校验类名</strong>（只排除自身窗口）</td></tr>
+<tr><td>无边框窗口的隐形边框</td><td><code>GetWindowRect</code> 比可见区域大 7px 左右 → 面板与窗口之间出现莫名缝隙，或反过来压住内容</td><td><code>DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)</code> 取可见边界；拿不到时退回 <code>GetWindowRect</code> 并补偿估算值</td></tr>
+<tr><td>DPI 虚拟化</td><td>130%/150% 缩放的副屏上坐标错位，面板"贴"到错误位置</td><td>进程级 <code>PER_MONITOR_AWARE_V2</code>；所有坐标统一物理像素，只在显示层换算</td></tr>
+<tr><td>跨完整性级别（UIPI）</td><td>资源管理器以管理员身份运行时，非提权进程的窗口操作可能被拒</td><td>捕获失败 → 提示"目标窗口权限更高，无法伴随"，退回常驻型；不做提权，避免引导用户以管理员运行</td></tr>
+<tr><td>Win11 资源管理器标签页</td><td>一个 HWND 承载多个标签，无法"伴随某个标签"</td><td>明确以<strong>窗口</strong>为单位绑定；标签切换不改变绑定、也不改变面板位置（否则用户切标签面板乱跳）</td></tr>
+<tr><td>资源管理器重启（更新/崩溃）</td><td>HWND 失效，跟随继续调 <code>SetWindowPos</code> 会静默失败</td><td><code>IsWindow</code> 为假 → 立即解绑、停钩子、隐藏覆盖窗；可选"重新寻找同名窗口"（默认关闭，避免绑错）</td></tr>
+<tr><td>资源管理器最大化（高频）</td><td>没有空位可贴</td><td>贴屏边 + 允许重叠（②的降级 1），并在设置里提供"最大化时隐藏"选项</td></tr>
+<tr><td>无法把小窗里的文件<strong>拖出</strong>到资源管理器</td><td>用户会自然想"拖出去"，而 OS 拖出与拖入同属 OLE，纯 Flet 无法发起</td><td>出站只走"移动到 / 复制到 目标文件夹"按钮；UI 上把目标文件夹做成显眼的一栏，并用文案引导（见下节流转语义）</td></tr>
+</tbody>
+</table>
+
+<div class="box dec">
+  <div class="lbl">决策 D12</div>
+  <p><strong>把"小窗"建模为"一个容器 + 两种形态 + 一个定位器"</strong>：<code>mode ∈ {pinned, companion}</code> 只影响"定位器"与"生命周期钩子"，文件接入（拖入/粘贴）、暂存列表、复制移动等业务逻辑两种形态<strong>完全复用</strong>。</p>
+  <ul class="tight">
+    <li>定位器抽象 <code>Locator.compute(panel_size, target) -&gt; Rect</code>：<code>PinnedLocator</code>（屏幕坐标 + 吸附）与 <code>CompanionLocator</code>（相对窗口 + 侧别 + 降级链）。换形态 = 换定位器，不动 UI。</li>
+    <li>跟随采用"出线程外 WinEventHook + 轮询兜底 + 单写者"，<strong>不做注入</strong>（与 D11 的 E3 否决一致）。</li>
+    <li>可见性严格与"失焦"解耦，否则 Ctrl+V 通道在伴随型下自相矛盾。</li>
+    <li>识别不到资源管理器时用"拾取窗口"兜底，从而对任意文件管理器都可伴随。</li>
+  </ul>
+  <p><em>被否方案</em>：① 只做一种形态、靠用户自己摆位置——伴随型的全部价值在"自动贴住"，手动摆就不成立；② 两种形态各写一套窗口与位置代码——会出现两套拖放/可见性 bug，维护成本翻倍；③ 用 <code>RegisterShellHookWindow</code> 监听资源管理器——粒度更细但文档化差、行为随系统版本变化，收益不抵风险。</p>
 </div>
 
 <h4>文件如何进入小窗：拖入 + 粘贴，两种交互的可行性完全不同</h4>
@@ -1322,9 +1430,9 @@ def stage_files(paths: list[str], source: str) -&gt; StageResult:
   </ul>
 </div>
 
-<h4>吸附、位置与 DPI</h4>
+<h4>定位与吸附：常驻型的补丁清单（伴随型见 ②③）</h4>
 
-<p>位置相关的坑比想象中多，逐条给出处理方式：</p>
+<p>下列坑在<strong>常驻型</strong>上必须逐条修；伴随型的定位已在 ②③ 单独定义，二者共用 <code>MonitorFromWindow</code> 与 DPI 处理这一套底层能力。</p>
 
 <table>
 <thead><tr><th style="width:22%">坑</th><th style="width:40%">表现</th><th style="width:38%">处理</th></tr></thead>
@@ -1348,6 +1456,41 @@ def stage_files(paths: list[str], source: str) -&gt; StageResult:
 </ol>
 
 <p>另外，需求 §七 想要"常用目标文件夹做成快捷按钮"，当前没有任何存储位置——需要一张新表（v4 迁移里的 <code>panel_target</code>：<code>id, path, label, sort, last_used_at</code>）。</p>
+
+<h4>暂存 → 目标文件夹：流转语义</h4>
+
+<p>伴随型的价值在于"把 A 文件夹的东西搬到 B 文件夹"，因此必须把<strong>目标文件夹</strong>当成一等概念，而不是隐藏在"应用到选中"按钮后面。完整流转定义如下：</p>
+
+<pre><code>[入站]  资源管理器拖入 / Ctrl+V / 文件选择
+          ↓  统一进入 stage_files(paths, source)  → 去重、校验存在性、上限
+       ┌──────────────────────────────────────┐
+       │  暂存区（staged，绝对路径 + 选中态）    │
+       └──────────────────────────────────────┘
+          ↓  选择目标文件夹（三种来源，见下）
+[出站]  移动到 / 复制到  → 逐个执行 → 结果面板（成功 / 失败原因）
+          ↓
+       移动成功 → 从暂存移除；复制成功 → 保留（可再次投递）
+          ↓
+       单步撤销（仅本次会话，见 ④）</code></pre>
+
+<table>
+<thead><tr><th style="width:20%">环节</th><th style="width:80%">语义定义</th></tr></thead>
+<tbody>
+<tr><td>目标文件夹从哪来</td><td>① <strong>常用目标</strong>：<code>panel_target</code> 表里的快捷按钮（伴随型的核心，通常就是"另一个常用文件夹"）；② <strong>临时选择</strong>：FilePicker 选目录，选完可"存为常用"；③ <strong>绑定窗口的父级/当前目录</strong>：仅作为"反向来源"提示，<strong>不会自动成为目标</strong>（否则用户容易把文件搬回原处）</td></tr>
+<tr><td>两种形态的差异</td><td>常驻型：目标是"用户当前选中的那个"；伴随型：默认选中"最近用过的常用目标"，并在面板顶部常显目标路径——因为伴随型的使用节奏是"连续投递"，每次都要重选目标就失去了意义</td></tr>
+<tr><td>复制 vs 移动</td><td>沿用现有双模式按钮；移动成功后从暂存移除，复制成功后保留。另给"成功后自动清空"开关（默认关），避免误以为已清空</td></tr>
+<tr><td>同名冲突</td><td>沿用 <code>报告.pdf → 报告(1).pdf</code>（<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L257-L267">filepanel.py:257-267</a>）；跨卷移动失败（<code>EXDEV</code> 类场景）自动降级为"复制 + 删除源"，并如实报告</td></tr>
+<tr><td>源已失效</td><td>执行时逐条校验：路径不存在 / 无权限 / 被占用 → 该条计入失败并给出原因，<strong>其余条目继续</strong>（不整批回滚）</td></tr>
+<tr><td>目标不可写</td><td>只读介质、被占用、路径不存在 → 在开始前预检目标目录可写性；不可写时直接拒绝并提示，不留"做了一半"的中间态</td></tr>
+<tr><td>单步撤销</td><td>记录本次操作的 <code>(src, dst)</code> 列表，5 分钟内可"撤销上一步"：移动 → 移回原位；复制 → 删除目标副本（仅当目标仍是本次写入的那份，用大小+mtime 校验）。<strong>不做多级撤销栈</strong></td></tr>
+<tr><td>跨形态一致</td><td>以上规则对两种形态完全相同——它们只影响窗口怎么摆，不影响文件怎么流</td></tr>
+</tbody>
+</table>
+
+<div class="box warn">
+  <h4>必须在 UI 上纠正的用户预期</h4>
+  <p>"拖进来"能满足，"拖出去"不能满足（OS 拖出同属 OLE，纯 Flet 无法发起，见 ④ 表末条）。因此伴随型的界面必须让<strong>出站动作足够显眼</strong>：目标文件夹常显在顶部、快捷目标做成一排按钮、选中的条目旁直接给"移动到 / 复制到"。否则用户会持续尝试把小窗里的文件拖回资源管理器，然后判定"这功能是坏的"。</p>
+</div>
 
 <h3 id="s5-3">5.3 记账凭证图片</h3>
 
@@ -1578,6 +1721,10 @@ pyinstaller --noconfirm --clean ^
 <tr><td><strong>R6</strong> 数据目录迁移到 %APPDATA%</td><td>迁移失败或迁移后"看起来丢数据"</td><td>复制而非移动；迁移后逐表比对条数；失败则继续使用旧路径并提示</td><td><code>portable.flag</code> 强制旧行为；或设置项 <code>paths.root</code> 指定目录</td></tr>
 <tr><td><strong>R7</strong> 拖入覆盖窗（E2）</td><td>覆盖窗与 Flet 小窗位置漂移 → "看得见拖不进"；覆盖窗在运行期崩溃 → 拖放整条链路失效；小窗隐藏后覆盖窗仍接收拖放 → 幽灵窗口；投放区点击被吃掉 → 用户以为小窗卡了</td><td>覆盖窗位置由"小窗矩形 → 屏幕坐标"的单一函数计算（含 DPI 换算），不做增量累加；小窗每次 show/hide/move 都强制同步一次；STA 线程内任何异常只停用拖入并上报，<strong>不影响主程序</strong>；小窗隐藏时先 detach 再隐藏；投放区内不放置任何按钮</td><td><code>panel_drop_mode = paste</code> 立即降级（保留 Ctrl+V 与按钮，业务目标仍可达）；<code>native</code> 模式用于对照排障；README 标注"拖入暂不可用"</td></tr>
 <tr><td><strong>R8</strong> Ctrl+V 劫持文本粘贴</td><td>用户在备注/搜索/重命名框里粘贴文字 → 被当成"导入文件"，数据流被打断且行为不可预期</td><td>白名单：仅非文本控件持有焦点时拦截；无法判定焦点时<strong>默认不拦截</strong>；提示条写明"请在小窗空白处 Ctrl+V"；剪贴板非文件时只提示不动作</td><td>设置项 <code>panel_paste_hotkey=0</code> 关闭快捷键，仅保留"粘贴文件"按钮</td></tr>
+<tr><td><strong>R9</strong> 伴随定位漂移 / 抖动</td><td>隐形边框 + DPI 虚拟化导致"看起来差一点"；跟随期间两个写入方互相覆盖 → 面板抽搐；钩子事件过密 → CPU 飙高</td><td>统一用 <code>DWM</code> 可见边界与物理像素；<strong>单写者</strong>（跟随期只有 Win32 写位置）；事件 60–120ms 去抖 + 拖动结束补一次；矩形未变不调 <code>SetWindowPos</code></td><td><code>panel_follow=0</code> 退化为"绑定即定位一次"；<code>panel_side</code> 手工指定左/右；<code>panel_mode=pinned</code> 完全退回常驻</td></tr>
+<tr><td><strong>R10</strong> 可见性策略与交互自相矛盾</td><td>若实现成"资源管理器失焦即隐藏"，伴随型下 Ctrl+V 永远按不出来（切到小窗即失焦）</td><td>隐藏条件只允许三种：绑定窗口最小化 / 销毁、用户关闭、切换形态；全屏应用单独规则；<strong>禁止任何基于"失焦"的隐藏</strong></td><td>提供 <code>panel_auto_hide=0</code>（默认关）强制常显；伴随型不提供"失焦隐藏"选项，从根上避免误配</td></tr>
+<tr><td><strong>R11</strong> 目标窗口识别失败</td><td>第三方文件管理器类名不同、资源管理器以管理员运行、或资源管理器刚重启 → 绑定失败，用户以为功能坏了</td><td>"拾取窗口"模式兜底（<code>WindowFromPoint</code>，不校验类名）；UIPI 失败给出可读原因；<code>IsWindow</code> 巡检自动解绑</td><td>识别失败时自动回落常驻型并提示；<code>panel_mode</code> 记忆上次成功形态，开机不反复失败</td></tr>
+<tr><td><strong>R12</strong> 双形态状态撕裂</td><td>切换形态时旧形态的跟随钩子/覆盖窗/拖放目标未清理 → 幽灵窗口、重复接收拖放、位置被两处同时改</td><td>形态切换走统一的 <code>teardown() → setup()</code>，<code>teardown</code> 必须：停钩子、detach 拖放、销毁覆盖窗、保存位置；有单测覆盖"切换两次后只剩一个窗口"</td><td>切换失败自动回退到切换前形态；异常时 <code>panel_mode=pinned</code> 强制单一形态重建</td></tr>
 </tbody>
 </table>
 
@@ -1594,6 +1741,11 @@ pyinstaller --noconfirm --clean ^
 <tr><td><code>panel_drop_mode</code></td><td><code>auto</code></td><td><code>auto</code>（原生优先，否则覆盖窗，再否则 paste）/ <code>native</code> / <code>paste</code></td></tr>
 <tr><td><code>panel_paste_hotkey</code></td><td><code>1</code></td><td>小窗内 Ctrl+V 导入文件；置 0 则只保留"粘贴文件"按钮</td></tr>
 <tr><td><code>panel_recurse_dirs</code></td><td><code>0</code></td><td>拖入/粘贴的文件夹是否递归展开为文件列表</td></tr>
+<tr><td><code>panel_mode</code></td><td><code>pinned</code></td><td><code>pinned</code>（常驻）/ <code>companion</code>（伴随）；记忆上次成功形态</td></tr>
+<tr><td><code>panel_follow</code></td><td><code>1</code></td><td>伴随型是否跟随目标窗移动；0 = 绑定即定位一次</td></tr>
+<tr><td><code>panel_side</code></td><td><code>auto</code></td><td><code>auto</code> / <code>left</code> / <code>right</code>：伴随型的贴靠侧别</td></tr>
+<tr><td><code>panel_gap</code></td><td><code>8</code></td><td>伴随型与目标窗的间距（物理像素）</td></tr>
+<tr><td><code>panel_topmost</code></td><td><code>1</code></td><td>是否置顶；伴随型建议保持 1，否则会被资源管理器盖住</td></tr>
 <tr><td><code>paths.root</code></td><td>空（自动）</td><td>手动指定数据根目录，排障用</td></tr>
 <tr><td><code>db.wal</code></td><td><code>1</code></td><td>WAL 开关；检测到同步盘时自动置 0</td></tr>
 <tr><td><code>ui.legacy_page_api</code></td><td><code>0</code></td><td>强制走 <code>build(page)</code> 旧契约（页面迁移期的保险）</td></tr>
@@ -1658,6 +1810,17 @@ pyinstaller --noconfirm --clean ^
 </tbody>
 </table>
 
+<h3 id="s8-4">8.4 需求基线变更（需回填《需求文档》）</h3>
+
+<table>
+<thead><tr><th style="width:12%">变更</th><th style="width:36%">内容</th><th style="width:52%">影响与待办</th></tr></thead>
+<tbody>
+<tr><td>需求增量</td><td>悬浮小窗由单一形态扩展为<strong>常驻型 + 资源管理器伴随型</strong>两种</td><td>《需求文档.md》v1.1 §七 只描述了"常驻桌面 + 吸附屏幕边缘"，<strong>没有伴随型</strong>。需回填为 v1.2：补充两种形态、伴随型的定位与跟随预期、以及"不能拖出"的明确边界。否则验收时会出现"文档没写、但我认为该有"的争议</td></tr>
+<tr><td>需求澄清</td><td>文件接入为<strong>拖入 + Ctrl+V 双通道</strong></td><td>已口头确认；同样需写入需求文档 §七，并把"不能从小窗拖出到资源管理器"写成显式限制（这是技术边界，不是未做）</td></tr>
+<tr><td>需求取舍</td><td>伴随型"绑定单位 = 窗口"而非标签页</td><td>Win11 资源管理器有标签页，但 OS 层面无法区分标签。需在需求里写明，避免验收时按"标签"提要求</td></tr>
+</tbody>
+</table>
+
 <h2 id="s9"><span class="num">9</span>分阶段落地顺序</h2>
 
 <p>排序原则：<strong>先"能跑"，再"不会丢数据"，再"功能齐全"，最后"能装到别人电脑上"</strong>。每个阶段都有独立的完成定义，任何阶段结束都处于"可交付"状态——这样即使中途停顿，仓库也不是半成品。</p>
@@ -1668,7 +1831,7 @@ pyinstaller --noconfirm --clean ^
 <tr><td><strong>M0</strong><br>能跑起来</td><td>修 B-01（<code>month_summary</code> 解包）、B-03（精确 pin 依赖）、新建 <code>ui/kit.py</code> 收敛触点、修 README 的 8 处不一致、补 <code>.gitignore</code></td><td>① 干净 venv <code>pip install -r requirements.txt</code> 后 <code>python main.py</code> 无异常；② 五页可切换、仪表盘显示金额；③ <code>python -W error::DeprecationWarning main.py</code> 零警告；④ <code>git status --ignored</code> 无附件泄露</td><td>不动数据层、不拆包、不加功能。目标是"让基线可信"</td></tr>
 <tr><td><strong>M1</strong><br>数据地基</td><td>拆 <code>data/conn.py</code> + <code>data/schema.py</code>；实现迁移框架与 v2；路径改 <code>%APPDATA%</code>；WAL + <code>busy_timeout</code> + <code>tx()</code>；备份改在线 API + zip + 校验</td><td>① 用当前 <code>init_db()</code> 造一个含 200 行数据的"旧库"，升级后 <code>user_version=2</code> 且逐条数据一致、金额零误差；② 故意中断迁移 → 从快照恢复且库可用；③ 把一个 <code>.db</code> 重命名为 <code>moneybook.db</code> 冒充 → 被识别并拒绝；④ 备份 zip → 删库 → 还原 → 记账与附件条数一致</td><td>不动 UI 逻辑；<code>db.py</code> 保留为门面，页面一行不改</td></tr>
 <tr><td><strong>M2</strong><br>功能闭环</td><td>按需求矩阵补 13 个 ❌ 与 10 个 🟡：记账（标签/凭证/分类管理/预算/导出）、库存（借还/流水/搜索）、收藏（抓标题降级方案/标签筛选）、密码本（懒解密/自动锁/5s 剪贴板/TOTP/生成器）、设置页（主题/语言/自启/小窗）、i18n 接入</td><td>① 需求矩阵 28 项全部 ✅；② 每模块"增删改查 + 导出"往返无错；③ CSV 用 Excel 打开无乱码；④ 密码本 100 条解锁 &lt; 1s、复制响应 &lt; 100ms</td><td>不做小窗形态改造；不做加密格式 v2（只做 key 缓存）</td></tr>
-<tr><td><strong>M3</strong><br>小窗与自启</td><td>PanelHost 三实现；<strong>文件双通道接入</strong>（E1 spike → E2 覆盖窗 / Ctrl+V + 按钮 + FilePicker，汇入同一 <code>stage_files</code>）；吸附（工作区 + DPI + 多屏）；位置持久化；复制/移动的结果反馈；注册表自启 + 单实例</td><td>① Win10/Win11 真机 125% DPI 双屏下位置记忆误差 ≤ 2px；② 拔掉副屏后小窗不越界；③ 1000 个文件批量移动零丢失（前后 hash 对比）；④ 重启系统后 60s 内自动出现；⑤ 双击两次只有一个实例；⑥ <strong>拖入与粘贴各自通过 §10.4 的交互验收</strong>（各 5 条以上用例）；⑦ 小窗隐藏后覆盖窗同步消失（无幽灵窗口）</td><td>不做 DLL 注入 / 全局钩子；不追求"直接把 drop target 挂到 Flet 窗口本体上"（E3 已否决）。拖入若真机不通过，按决策 D11 降级为 <code>paste</code> 并记为最高优先级缺陷，不静默过关</td></tr>
+<tr><td><strong>M3</strong><br>小窗与自启</td><td><strong>M3a 常驻型</strong>：PanelHost 三实现；文件双通道接入（E1 spike → E2 覆盖窗 / Ctrl+V + 按钮 + FilePicker，汇入同一 <code>stage_files</code>）；工作区吸附 + DPI + 多屏；位置持久化；复制/移动结果反馈。<br><strong>M3b 伴随型</strong>：<code>PanelMode</code> + <code>Locator</code> 抽象；<code>window_tracker</code>（前台识别 / 拾取窗口）；相对定位三级降级；WinEventHook 跟随 + 去抖 + 单写者；生命周期（最小化隐藏 / 关闭解绑 / 重启自愈）；目标文件夹常显 + 常用目标 + 单步撤销。<br><strong>共用</strong>：注册表自启 + 单实例</td><td>① Win10/Win11 真机 125% DPI 双屏下常驻位置误差 ≤ 2px；② 拔掉副屏后不越界；③ 1000 个文件批量移动零丢失（hash 对比）；④ 重启系统后自启 60s 内出现；⑤ 双击两次只有一个实例；⑥ 拖入与粘贴各自通过 10.4（12 条用例）；⑦ 小窗隐藏后覆盖窗同步消失；⑧ <strong>伴随型通过 10.5</strong>（贴靠精度、跟随延迟、窗口关闭解绑、最大化降级、拾取窗口）</td><td>不做 DLL 注入 / 全局钩子；不做"拖出到资源管理器"（OS 拖出无法发起）；不做标签页级绑定。若伴随型真机不达标，可只发常驻型并标注"伴随型 Beta"，但<strong>不得默认开启</strong></td></tr>
 <tr><td><strong>M4</strong><br>安全硬化</td><td>密文格式 v2（版本字节 + 参数入库 + AAD）；改主密码流程；日志脱敏；删除 <code>ledger.amount</code> 影子列（v3 迁移）</td><td>① 篡改任一密文 → 解密失败但不崩、不影响其他条目；② 改主密码后全部条目可解；③ 迁移脚本幂等（连跑两次结果一致）；④ 日志中 grep 不到任何明文密码/主密码</td><td>不做进程隔离、不做密钥硬件保护（超出定位）</td></tr>
 <tr><td><strong>M5</strong><br>打包发布</td><td>onedir 打包 + 图标/版本文件 + 日志与顶层异常 + 干净虚机验收 + README 重写 + 发布检查单</td><td>§6.6 的 11 项全过；冷启动 ≤ 5s；首启无缺失 DLL/无 Python 依赖；卸载无残留启动项</td><td>不做安装器（除非用户明确要求 NSIS/Inno）</td></tr>
 </tbody>
@@ -1693,7 +1856,7 @@ pyinstaller --noconfirm --clean ^
 <tr><td>库存</td><td>新增物品、±数量并留流水、设低库存阈值看预警、借出并归还、搜索排序、导出</td><td>流水条数 = 变更次数；借还后 <code>returned=1</code> 且有归还日期</td></tr>
 <tr><td>收藏夹</td><td>粘贴 URL 自动带出标题（无网时优雅降级）、标签筛选、点击用默认浏览器打开</td><td>断网状态下新增不阻塞、不报错，标题回落为域名</td></tr>
 <tr><td>密码本</td><td>设主密码 → 重启 → 解锁 → 新增/复制/TOTP/生成器 → 静置自动锁 → 改主密码</td><td>复制后 5s 剪贴板为空；静置 5min 后页面转锁定态</td></tr>
-<tr><td>悬浮小窗</td><td>开关、拖动、吸附、记住位置、<strong>拖入文件</strong>、<strong>Ctrl+V 粘贴文件</strong>、批量暂存、复制/移动、同名重命名</td><td>同名文件落地为 <code>报告(1).pdf</code>；重启后位置一致；两种导入方式均可用（细则见 10.4）</td></tr>
+<tr><td>悬浮小窗</td><td><strong>常驻型</strong>：开关、拖动、吸附、记住位置、拖入、Ctrl+V、批量暂存、复制/移动、同名重命名；<strong>伴随型</strong>：绑定资源管理器、自动贴靠与跟随、解绑、常用目标、单步撤销</td><td>两种形态均可用；同名文件落地为 <code>报告(1).pdf</code>；细则见 10.4 / 10.5</td></tr>
 <tr><td>设置</td><td>切换深浅色（含跟随系统）、切换中英文、开关开机自启、开关小窗</td><td>切换语言后导航与页面文案同步变化；自启状态回读一致</td></tr>
 </tbody>
 </table>
@@ -1750,6 +1913,35 @@ pyinstaller --noconfirm --clean ^
 </tbody>
 </table>
 
+<h3 id="s10-5">10.5 双形态专项验收（常驻型 / 伴随型）</h3>
+
+<p>两种形态的生命周期与定位逻辑不同，验收必须分开；<strong>任何一个 L/P/F 用例失败即视为该形态不通过</strong>，不接受"看起来能用"。</p>
+
+<table>
+<thead><tr><th style="width:8%">组</th><th style="width:6%">#</th><th style="width:46%">用例</th><th style="width:40%">通过标准</th></tr></thead>
+<tbody>
+<tr><td rowspan="5"><strong>生命周期</strong></td><td>L-1</td><td>启动应用（<code>panel_mode=companion</code>）</td><td>不创建伴随窗；点击"伴随资源管理器"后才出现并完成绑定</td></tr>
+<tr><td>L-2</td><td>绑定窗口最小化 → 还原</td><td>最小化时面板与覆盖窗一起隐藏；还原后 1s 内贴回原位</td></tr>
+<tr><td>L-3</td><td>关闭绑定窗口</td><td>提示"已解除伴随"，窗口销毁，无残留窗口句柄、拖放不再响应</td></tr>
+<tr><td>L-4</td><td>任务管理器强杀 <code>explorer.exe</code> 后自动重启</td><td>面板不崩溃、自动解绑；不出现"幽灵窗口"接走拖放</td></tr>
+<tr><td>L-5</td><td>两种形态来回切换 3 次后退出应用</td><td>全过程始终只有一个面板窗口；退出后进程与钩子清理干净</td></tr>
+<tr><td rowspan="5"><strong>定位</strong></td><td>P-1</td><td>常规尺寸的资源管理器窗口（右侧有空位）</td><td>面板右侧贴靠，间距 8px，顶部对齐，<strong>不覆盖文件列表</strong>（误差 ≤ 2px）</td></tr>
+<tr><td>P-2</td><td>资源管理器拖到屏幕最右</td><td>自动镜像到左侧并记住该侧；下一次同窗口优先左侧</td></tr>
+<tr><td>P-3</td><td>资源管理器最大化（高频场景）</td><td>走"贴屏边"降级：面板停在该显示器工作区右边缘，不越界、不压任务栏</td></tr>
+<tr><td>P-4</td><td>副屏 150% 缩放</td><td>仍精确贴合（误差 ≤ 2px）；<strong>不跑到主屏</strong></td></tr>
+<tr><td>P-5</td><td>拾取窗口模式绑定第三方文件管理器</td><td>不校验类名即可绑定并定位（排除自身窗口）</td></tr>
+<tr><td rowspan="5"><strong>跟随</strong></td><td>F-1</td><td>拖动资源管理器窗口</td><td>面板跟随，滞后 ≤ 200ms；松手后补正到 8px</td></tr>
+<tr><td>F-2</td><td>快速来回拖动 10 次</td><td>不抖不闪（去抖生效）；CPU 无持续攀升</td></tr>
+<tr><td>F-3</td><td>关闭 <code>panel_follow</code></td><td>窗口移动时面板不动，但保持可见、可拖入、可粘贴</td></tr>
+<tr><td>F-4</td><td>切到浏览器等其他应用（非全屏）</td><td>面板<strong>保持可见</strong>（不因失焦隐藏）</td></tr>
+<tr><td>F-5</td><td>进入全屏视频/游戏</td><td>面板自动隐藏；退出全屏后恢复原位</td></tr>
+<tr><td rowspan="4"><strong>流转</strong></td><td>T-1</td><td>伴随型下：资源管理器 Ctrl+C → 切到面板 Ctrl+V</td><td>文件成功入暂存（验证可见性与失焦已解耦）</td></tr>
+<tr><td>T-2</td><td>伴随型下从资源管理器拖文件到面板投放区</td><td>入暂存且投放区不遮挡资源管理器列表</td></tr>
+<tr><td>T-3</td><td>选中 5 项 → 移动到常用目标</td><td>源消失、目标出现、暂存移除；结果面板显示 5 成功</td></tr>
+<tr><td>T-4</td><td>移动后点"撤销上一步"，以及目标目录只读时再移动</td><td>撤销后文件回到原处；只读目标在开始前被拒绝，不留半成品</td></tr>
+</tbody>
+</table>
+
 <h2 id="s11"><span class="num">11</span>附录</h2>
 
 <h3 id="s11-1">A. 关键接口基线（写作时点的事实）</h3>
@@ -1784,6 +1976,8 @@ pyinstaller --noconfirm --clean ^
 <tr><td>5</td><td>125%/150% DPI 与双屏下的窗口/控件坐标换算</td><td>偏差大 → 只持久化"相对工作区的比例"而非绝对像素</td></tr>
 <tr><td>6</td><td>剪贴板读 <code>CF_HDROP</code>（ctypes）在资源管理器 Ctrl+C 后可用</td><td>失败 → 退化为 FilePicker 选择文件</td></tr>
 <tr><td>6b</td><td><strong>目标 Flet 版本是否提供"OS 文件拖入"事件</strong>（E1 spike）；以及自建覆盖窗 E2 能否稳定跟随小窗（移动/DPI/隐藏）</td><td>E1 无、E2 不稳 → <code>panel_drop_mode=paste</code> 降级并在 README 标注"拖入暂不可用"，同时列为最高优先级缺陷（决策 D11）</td></tr>
+<tr><td>6c</td><td><code>EnumWindows</code> 能否稳定枚举到 <code>CabinetWClass</code>（Win10/11 一致）、<code>DwmGetWindowAttribute(EXTENDED_FRAME_BOUNDS)</code> 与 <code>GetWindowRect</code> 的差值、以及 <code>PER_MONITOR_AWARE_V2</code> 声明后的坐标一致性</td><td>取不到 DWM 边界 → 用 <code>GetWindowRect</code> + 估算补偿；DPI 仍错位 → 降级为"只贴屏边、不贴窗口"</td></tr>
+<tr><td>6d</td><td><code>SetWinEventHook</code>（<code>EVENT_OBJECT_LOCATIONCHANGE</code>，<code>WINEVENT_OUTOFCONTEXT</code>）在独立消息泵线程上的稳定性与去抖效果</td><td>钩子不稳/漏事件 → 退化为 120–200ms 轮询；仍抖动 → <code>panel_follow=0</code>（绑定即定位一次）</td></tr>
 <tr><td>7</td><td><code>webbrowser.open</code> 在打包后能否正确唤起默认浏览器</td><td>失败 → 改用 <code>os.startfile</code>（Windows 专用）</td></tr>
 <tr><td>8</td><td>tkinter 改用 <code>FilePicker</code> 后目录选择是否可用</td><td>失败 → 保留 tkinter 并接受体积/闪窗代价</td></tr>
 </tbody>
@@ -1805,6 +1999,7 @@ pyinstaller --noconfirm --clean ^
 <tr><td>D9</td><td>金额改整数分存储</td><td><a href="#s3-2">3.2</a></td><td>维持 REAL；用 DECIMAL</td></tr>
 <tr><td>D10</td><td>文件进小窗：拖入 + 粘贴双通道，三通道共用 <code>stage_files</code></td><td><a href="#s5-2">5.2</a> / <a href="#s10-4">10.4</a></td><td>只做粘贴；只等 Flet 原生；注入 Flutter 进程（E3）</td></tr>
 <tr><td>D11</td><td>拖入实现：E1 原生优先 → E2 覆盖投放窗兜底，<code>panel_drop_mode</code> 可降级</td><td><a href="#s5-2">5.2</a></td><td>DLL 注入 / 全局钩子；用 Tk 承载面板（E4）</td></tr>
+<tr><td>D12</td><td>小窗双形态：<code>PanelMode</code> + 可替换 <code>Locator</code>；伴随型相对定位 + 跟随；可见性与失焦解耦</td><td><a href="#s5-2">5.2</a> / <a href="#s10-5">10.5</a></td><td>只做一种形态；两套窗口代码；<code>RegisterShellHookWindow</code></td></tr>
 </tbody>
 </table>
 
