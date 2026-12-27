@@ -15,6 +15,7 @@ moneybook-backup-*.zip
 moneybook_attachments.restore.tmp/
 .restore-in-progress
 .restore-in-progress.tmp
+*.restore-failed.*
 
 # —— Python ——
 __pycache__/

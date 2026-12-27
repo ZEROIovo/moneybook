@@ -161,25 +161,34 @@ def _assert_no_wal(path):
         raise RuntimeError("快照仍存在未合并的 WAL：%s" % wal)
 
 
-def _snapshot(conn, data_dir, version):
-    """升级前在线快照：先 checkpoint(TRUNCATE)，快照不得残留 -wal。"""
+def _snapshot(db_file, data_dir, version):
+    """锁内用第二连接取在线快照（不能在同一连接的事务里 backup）。
+
+    BEGIN IMMEDIATE 期间第二连接仍可读已提交状态（WAL/回滚日志均支持），
+    因此快照不会包含本次未提交的迁移。
+    """
+    if not db_file:
+        raise RuntimeError("无法定位数据库文件，不能创建迁移快照")
     os.makedirs(data_dir, exist_ok=True)
-    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     path = os.path.join(data_dir, "moneybook.db.migrate-v%d.bak" % version)
     for suffix in ("", "-wal", "-shm"):
         if os.path.exists(path + suffix):
             os.remove(path + suffix)
-    dst = sqlite3.connect(path)
+    src = sqlite3.connect(db_file, timeout=5)
     try:
-        conn.backup(dst)
+        dst = sqlite3.connect(path)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
     finally:
-        dst.close()
+        src.close()
     _assert_no_wal(path)
     return path
 
 
 def _restore_snapshot(conn, path):
-    """用快照覆盖当前连接指向的库（回滚失败迁移）。"""
+    """用快照覆盖当前连接指向的库（仅在 rollback 失败或完整性校验失败时）。"""
     src = sqlite3.connect(path)
     try:
         src.backup(conn)
@@ -188,11 +197,13 @@ def _restore_snapshot(conn, path):
 
 
 def _safe_rollback(conn):
+    """回滚并返回是否成功；没有事务也视为成功（无需恢复）。"""
     try:
         if conn.in_transaction:
             conn.rollback()
+        return True
     except sqlite3.OperationalError:
-        pass
+        return False
 
 
 def _assert_supported(version):
@@ -203,29 +214,37 @@ def _assert_supported(version):
         )
 
 
+def _integrity_ok(conn):
+    try:
+        return conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    except sqlite3.DatabaseError:
+        return False
+
+
 def run(conn, data_dir):
     """执行迁移。conn 必须是 isolation_level=None（显式事务）。返回最终版本。
 
-    顺序：预检版本（零写入）→ 快照 → BEGIN IMMEDIATE → 重读版本 →
-    事务内 ensure_columns + 版本脚本 → 提交。失败回滚并还原快照，
-    原始异常优先抛出。
+    顺序：预检版本（零写入）→ BEGIN IMMEDIATE → 锁后重读版本 →
+    第二连接取快照 → 事务内 ensure_columns + 版本脚本 → 提交。
+    失败只回滚；仅当 rollback 失败或 integrity_check 不通过时才用快照恢复。
     """
     version = current_version(conn)
     _assert_supported(version)
     if version == SCHEMA_VERSION:
         return version
 
-    snapshot = _snapshot(conn, data_dir, version)
+    snapshot = None
     failed = True
     try:
         conn.execute("BEGIN IMMEDIATE")
         version = current_version(conn)          # 加锁后重读，避免并发升级
-        _assert_supported(version)
+        _assert_supported(version)               # 高版本：直接抛错，绝不恢复
         if version == SCHEMA_VERSION:
             conn.execute("COMMIT")
             failed = False
             return version
 
+        snapshot = _snapshot(_db_file(conn), data_dir, version)
         ensure_columns(conn)
         for target, migrate in MIGRATIONS:
             if version >= target:
@@ -238,8 +257,9 @@ def run(conn, data_dir):
         return version
     finally:
         if failed:
-            _safe_rollback(conn)
-            try:
-                _restore_snapshot(conn, snapshot)
-            except Exception:
-                pass  # 保留原始异常；快照文件仍在数据目录，可人工恢复
+            rolled_back = _safe_rollback(conn)
+            if snapshot and (not rolled_back or not _integrity_ok(conn)):
+                try:
+                    _restore_snapshot(conn, snapshot)
+                except Exception:
+                    pass  # 保留原始异常；快照文件仍在数据目录，可人工恢复

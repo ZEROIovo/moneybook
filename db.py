@@ -16,6 +16,7 @@ db.py — MoneyBook 数据库层（SQLite）
   - 凭证图片只存「相对路径」，图片文件放 moneybook_attachments/
 """
 
+import logging
 import os
 import pathlib
 import sqlite3
@@ -26,6 +27,9 @@ from datetime import datetime, date
 
 import db_migrations
 from services import backup as backup_service
+
+# 与 services.backup 共用同一把进程内锁（备份/还原/迁移互斥）
+DATA_LOCK = backup_service.DATA_LOCK
 
 # ---------------------------------------------------------------
 # 路径常量
@@ -77,6 +81,8 @@ WRITE_RETRIES = 3
 JOURNAL_MODE = "wal"
 JOURNAL_FALLBACK = False
 
+logger = logging.getLogger("moneybook.db")
+
 
 # ---------------------------------------------------------------
 # 连接管理
@@ -91,23 +97,30 @@ def _is_network_path(path):
 
 
 def _apply_pragmas(c):
-    """统一 PRAGMA：外键、忙等、WAL；设置后读回实际模式。"""
+    """统一 PRAGMA：网络路径先拒绝，再设置外键/忙等/WAL 并读回实际模式。"""
     global JOURNAL_MODE, JOURNAL_FALLBACK
+    if _is_network_path(DB_PATH):
+        raise RuntimeError(
+            "MoneyBook 不支持在共享/UNC 路径（%s）上运行：WAL 需要本地磁盘，"
+            "请把数据目录移到本机磁盘（映射网络盘无法可靠识别，请改用 UNC 检测）"
+            % DB_PATH)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA foreign_keys = ON")
     c.execute("PRAGMA busy_timeout = %d" % BUSY_TIMEOUT_MS)
     mode = c.execute("PRAGMA journal_mode = WAL").fetchone()[0].lower()
     if mode != "wal":
-        if _is_network_path(DB_PATH):
-            raise RuntimeError(
-                "MoneyBook 不支持在共享/网络路径（%s）上运行：WAL 需要本地磁盘，"
-                "请把数据目录移到本机磁盘（可用 MONEYBOOK_DATA_DIR 指定）" % DB_PATH)
         mode = c.execute("PRAGMA journal_mode = DELETE").fetchone()[0].lower()
         if mode not in ("delete", "truncate", "persist"):
             raise RuntimeError("无法启用数据库日志模式（当前为 %s）" % mode)
         JOURNAL_MODE = mode
         JOURNAL_FALLBACK = True
+        logger.warning("WAL 不可用，已降级为 %s：%s", mode, DB_PATH)
     return c
+
+
+def journal_status():
+    """返回实际日志模式与是否降级，供 UI/日志读取。"""
+    return {"mode": JOURNAL_MODE, "fallback": JOURNAL_FALLBACK}
 
 
 def _open_configured(isolation_level=""):
@@ -333,7 +346,12 @@ def _migrate_db_file(db_path, work_dir):
 
 def init_db():
     """建库建表 + 迁移 —— 程序启动时调用一次即可（幂等）。"""
-    # 0) 上次还原若中断，先回滚到 .bak（仅标记存在时才写）
+    with backup_service.operation_lock("初始化/迁移", blocking=True):
+        _init_db_locked()
+
+
+def _init_db_locked():
+    # 0) 上次还原若中断，先按 marker 记录回滚（仅标记存在时才写）
     backup_service.recover_pending_restore(DB_PATH, ATTACHMENTS_DIR)
 
     # 1) 版本前置检查：只读连接，高于程序支持版本立即失败，零写入
@@ -354,7 +372,7 @@ def init_db():
     with transaction() as c:
         _seed_defaults(c)
 
-    # 4) 补列 + 版本迁移（快照之后在事务内完成，失败回滚）
+    # 4) 版本迁移（锁内快照 → 事务内补列/迁移，失败按规则回滚）
     _run_migrations()
 
 
@@ -679,9 +697,10 @@ def restore_from(src_path):
     包内库/附件先解到临时位置，迁移完成后再一次 rename 切换；旧库/旧附件
     保留为 .bak。还原后执行一次 init_db()（通常已是最新版本）。返回 DB_PATH。
     """
-    backup_service.restore_backup(
-        src_path, DB_PATH, ATTACHMENTS_DIR, db_migrations.SCHEMA_VERSION,
-        migrate=_migrate_db_file,
-    )
-    init_db()
+    with backup_service.operation_lock("还原", blocking=False):
+        backup_service.restore_backup(
+            src_path, DB_PATH, ATTACHMENTS_DIR, db_migrations.SCHEMA_VERSION,
+            migrate=_migrate_db_file,
+        )
+        init_db()
     return DB_PATH

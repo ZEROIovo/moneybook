@@ -135,42 +135,77 @@ moneybook/
 | --- | --- |
 | `moneybook.db` | 全部业务数据（SQLite，已启用 WAL） |
 | `moneybook.db-wal` / `-shm` | WAL 日志（正常运行时存在，随连接关闭自动清理，**不要手删**） |
-| `moneybook.db.bak` | 还原前对当前库的在线快照（切换开始时由旧库 rename 而来） |
+| `moneybook.db.bak` | 上一次成功还原前的稳定备份（由本次 `.bak.<run_id>` 提升而来） |
+| `moneybook.db.bak.<run_id>` | 还原切换期间的本次唯一备份；仅在 marker 标记 `db_renamed` 后才用于恢复 |
 | `moneybook.db.migrate-v<旧版本>.bak` | 升级前自动快照（如 `migrate-v1.bak`、`migrate-v2.bak`） |
 | `moneybook.db.restore.tmp` | 还原临时库（校验/迁移完成后才切换；异常清理） |
 | `moneybook_attachments/` | 记账凭证图片（库里只存相对路径） |
-| `moneybook_attachments.bak/` | 还原时旧附件目录（保留，不立即删除） |
+| `moneybook_attachments.bak/` | 上一次成功还原前的附件目录 |
+| `moneybook_attachments.bak.<run_id>/` | 还原切换期间的本次唯一附件备份 |
 | `moneybook_attachments.restore.tmp/` | 还原临时附件目录（同卷，最后一次 rename） |
-| `.restore-in-progress` | 还原进行中标记；启动时存在则自动回滚到 `.bak` |
+| `.restore-in-progress` | 还原 marker（run_id / phase / db_renamed / att_renamed / 本事务路径） |
+| `*.restore-failed.<run_id>` | 恢复时被替换下来的新附件目录（保留待查，不静默删） |
 | `moneybook-backup-YYYYMMDD-HHMM.zip` | `db.backup_to()` 缺省备份名 |
 
 > 打包态不能把数据放 exe 目录：`-F` 单文件模式运行时解压在 `%TEMP%\_MEIxxxx`，退出即删。
 > 测试/调试可用环境变量 `MONEYBOOK_DATA_DIR` 指向临时目录。
 
-> WAL 与备份：`db.conn()` / `db.get_conn()` 设置 `PRAGMA journal_mode=WAL`、`busy_timeout=5000`，
-> 并**读回实际模式**。若文件系统不支持 WAL：本地盘自动降级为 `delete`（`db.JOURNAL_MODE` 反映实际值）；
-> 共享/UNC 路径直接拒绝并给出专门错误（WAL 需要本地共享内存）。
-> 备份前先 `wal_checkpoint(TRUNCATE)` 并断言无 `-wal` 残留，再用在线备份 API 取一致快照，
-> 连同 `moneybook_attachments/` 打成 zip（含 `manifest.json`，`app_id=com.moneybook.desktop`）。
-> 还原也兼容旧版裸 `.db`（只还原库，不动附件）。
+### 7.1 Schema 版本与迁移
 
-### 7.2 还原原子性与崩溃恢复
+数据库版本记录在 `PRAGMA user_version`：v1 = M0 之前的骨架库（未写版本号），v2 = M1 基建，
+v3 = 当前版本（分类唯一约束修正）。
+`db.init_db()` 启动时先用**只读连接**读 `user_version`：高于程序支持版本立即抛错、零写入；
+随后建表、写入空库预设分类，最后进入 `db_migrations.run()`：
+
+1. 预检版本（零写入）→ `BEGIN IMMEDIATE` → **锁后重读版本**；
+   锁后版本 > 当前支持版本：直接抛错回滚，**绝不使用快照恢复**；
+2. 用**第二连接**在锁内取快照 `moneybook.db.migrate-v<旧版本>.bak`（同一连接事务内不能 backup）；
+3. 事务内 `ensure_columns` + 版本脚本 → 提交；
+4. 失败只 `ROLLBACK`；仅当 rollback 失败或 rollback 后 `integrity_check` 不通过时，才用快照恢复。
+
+v3 迁移（`_migrate_v2_to_v3`）：`ledger_category` 的唯一约束由 `name` 改为 `(name, type)`。
+SQLite 无法直接修改约束，迁移在事务内重建表（复制全部行并保留 id），再补齐 14 条默认分类。
+覆盖路径：新库直接 14 条；v1/v2 旧库升级后补回缺失的默认项（含收入「其他」）达到 14 条；
+自定义分类保留且 id 不变。
+
+### 7.2 备份
+
+`db.backup_to(dest=None)`：先 `wal_checkpoint(TRUNCATE)` 并断言无 `-wal` 残留，再用 SQLite
+在线备份 API 生成一致快照，连同 `moneybook_attachments/` 打成 zip（含 `manifest.json`，
+`app_id=com.moneybook.desktop`）。`dest` 缺省为数据目录 `moneybook-backup-YYYYMMDD-HHMM.zip`；
+`dest` 不允许等于或位于附件目录内。备份与还原互斥，第二个操作直接拒绝。
+
+> WAL：`db.conn()` / `db.get_conn()` **先**无条件拒绝共享/UNC 路径，再设置 `PRAGMA
+> journal_mode=WAL` 并读回实际模式。本地盘不支持 WAL 时降级为 `delete`，通过
+> `db.journal_status()` 与 `logging.warning` 暴露 `JOURNAL_FALLBACK`。
+> **映射网络盘在系统看来是本地盘，无法可靠识别**；如数据放在网络位置请使用 UNC 并在真机确认。
+> 备份/还原按实际日志模式处理（非 WAL 时没有 `-wal`）。
+
+### 7.3 还原原子性与崩溃恢复
 
 `db.restore_from(src)` 不在现库上原地写：
 
-1. 包内库/附件先解到临时位置，校验 `integrity_check`、`foreign_key_check`、`user_version`、
-   zip 路径穿越与解压体积上限；
+1. 包内库/附件先解到临时位置，校验 `integrity_check`、`foreign_key_check`、`user_version`；
+   zip 成员逐组件拒绝 `:`、盘符、`CON/NUL/COM1` 等保留名、尾随点/空格、上跳路径，
+   并用 `abspath + commonpath` 兜底；同时限制条目数与解压体积；
 2. 用 backup API 写成同卷 `moneybook.db.restore.tmp`，在临时库上完成 schema 迁移并复检；
-3. 写 `.restore-in-progress`（phase=`prepared`），随后旧库 rename 为 `moneybook.db.bak`、
-   临时库一次 `os.replace` 上线；附件同样「旧目录 rename 为 `.bak` → 临时目录 rename 上线」；
-4. 成功后删除标记；任一步失败立即回滚。若进程被杀，下次 `db.init_db()` 检测到标记会
-   自动回滚到 `.bak`（何时回滚见 `services/backup.py:recover_pending_restore`）。
+3. 写 `.restore-in-progress`：记录本次 `run_id`、唯一 `.bak.<run_id>` 路径、
+   `db_renamed` / `att_renamed` 标志；标志在 rename **前**置真，恢复时还要求路径存在；
+4. 旧库/旧附件 rename 为唯一 `.bak.<run_id>`，临时文件一次 `os.replace` 上线；
+   phase=`committed` 后才删除 marker，再把唯一备份提升为稳定 `.bak`；
+5. 任一步失败立即回滚；`.bak` 清理失败会显式报错，不静默吞。进程被杀时，
+   下次 `db.init_db()` 只按 marker 记录的本事务路径与标志恢复，**不会误用旧 `.bak`**；
+   marker 损坏/为空时：主库存在则只清理 marker，主库缺失则明确报错。
 
-> 范围说明：**M1 只交付数据层（迁移 + 备份/还原服务）**，备份/还原 UI 入口另立任务；
-> 本轮不实现双开互斥（`CreateMutexW` 属 ADR-008/M7），还原/备份运行期间请只开一个实例，
-> 该风险已列入验收清单。
+### 7.4 并发与进程内互斥
 
-### 7.3 Windows 真机验收命令（需 Windows 真机确认）
+`services/backup.py` 的 `DATA_LOCK`（`threading.RLock`）包住备份、还原、崩溃恢复与
+`db.init_db()` 迁移段；还原/备份使用非阻塞获取，第二个操作直接抛 `RestoreError`，
+不会互相破坏。跨进程双开互斥（`CreateMutexW`，ADR-008/M7）仍未实现，运行期间请只开一个实例。
+
+> 范围说明：**M1 只交付数据层（迁移 + 备份/还原服务）**，备份/还原 UI 入口另立任务。
+
+### 7.5 Windows 真机验收命令（需 Windows 真机确认）
 
 ```bat
 python -m venv .venv && .venv\Scripts\pip install -r requirements.txt
@@ -178,22 +213,9 @@ python -m venv .venv && .venv\Scripts\pip install -r requirements.txt
 .venv\Scripts\python main.py
 ```
 
-手工项：备份到 U 盘/网络盘路径应给出明确拒绝；备份 zip 在另一台机器还原后附件与分类完整；
-还原过程中强杀进程后重启，数据应回到还原前（`.bak`）且无 `.restore-in-progress` 残留。
-
-### 7.1 Schema 版本与迁移
-
-数据库版本记录在 `PRAGMA user_version`：v1 = M0 之前的骨架库（未写版本号），v2 = M1 基建，
-v3 = 当前版本（分类唯一约束修正）。
-`db.init_db()` 启动时先用**只读连接**读 `user_version`：高于程序支持版本立即抛错、零写入；
-随后建表、写入空库预设分类，最后进入 `db_migrations.run()`：预检版本 → 升级前在线快照 →
-`BEGIN IMMEDIATE` 后**重读版本** → 事务内 `ensure_columns` + 版本脚本 → 提交。
-失败会回滚并还原快照（原始异常优先抛出），重复启动幂等；程序拒绝打开降级库。
-
-v3 迁移（`_migrate_v2_to_v3`）：`ledger_category` 的唯一约束由 `name` 改为 `(name, type)`。
-SQLite 无法直接修改约束，迁移在事务内重建表（复制全部行并保留 id），再补齐 14 条默认分类。
-覆盖路径：新库直接 14 条；v1/v2 旧库升级后补回缺失的默认项（含收入「其他」）达到 14 条；
-自定义分类保留且 id 不变。
+手工项：共享/UNC 路径应被明确拒绝（映射网络盘另测）；备份到 U 盘后还原，附件与分类完整；
+还原过程中强杀进程后重启，数据应回到还原前且无 `.restore-in-progress` 残留；
+在设置页读取 `db.journal_status()`，确认降级状态可见。
 
 ---
 
@@ -234,7 +256,8 @@ v2 新增索引：`idx_ledger_date`、`idx_ledger_month_type`、`idx_inventory_l
 4. **小窗吸附屏幕边缘** —— `_snap_edge()` 已实现，尚未接入拖动回调
 5. **剪贴板文本历史** —— 次要功能，尚未细化
 6. **备份 / 还原 UI 入口** —— M1 只交付数据层，设置页按钮另立任务
-7. **双开互斥** —— 还原/备份/迁移期间建议单实例运行；`CreateMutexW` 属 ADR-008/M7，尚未实现
+7. **跨进程双开互斥** —— 进程内已有 `DATA_LOCK`（第二个还原会被拒绝）；`CreateMutexW` 属 ADR-008/M7，尚未实现
+8. **备份/还原 UI 读取 `db.journal_status()`** —— 数据层已暴露降级状态，界面接入待 UI 任务
 
 ---
 

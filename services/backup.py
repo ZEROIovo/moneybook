@@ -8,14 +8,16 @@ services/backup.py — 整库 + 附件备份 / 还原（ADR-009）
         moneybook.db                     在线快照（已含全部提交）
         moneybook_attachments/<相对路径>  附件（可为空目录）
         manifest.json                    app id / 版本 / 时间 / 附件数
-  - 还原（原子切换）：
+  - 还原（原子切换 + 可恢复）：
       1. 包内库/附件先解到临时位置，校验 integrity / 外键 / 版本 / 路径 / 体积；
       2. 用 backup API 写成同卷 `moneybook.db.restore.tmp`，在临时库上完成迁移；
-      3. 写 `.restore-in-progress` 标记，旧库 rename 为 `.bak`（不先删），
-         临时库一次 `os.replace` 切换；附件同样先 rename 旧目录、再切换；
-      4. 成功后删除标记；中途失败立即回滚，进程被杀则由
-         `recover_pending_restore()` 在下次 `init_db()` 回滚到 `.bak`。
+      3. 写 `.restore-in-progress`（含本次 run_id、唯一 `.bak.<run_id>` 路径与
+         db_renamed / att_renamed 标志）；旧库/旧附件 rename 后临时文件一次 replace；
+      4. 成功后 phase=committed → 删除标记 → 唯一 `.bak.<run_id>` 提升为稳定 `.bak`；
+      5. 中途失败立即回滚；进程被杀则由 `recover_pending_restore()` 在下次
+         `init_db()` 按 marker 记录的本事务路径与标志回滚，绝不猜测旧 `.bak`。
   - 兼容：restore 也接受旧版裸 .db（只还原库，不动附件）。
+  - 进程内并发：所有备份/还原/崩溃恢复共用 `DATA_LOCK`，第二个还原直接拒绝。
 
 本模块只依赖标准库，不 import db，避免循环依赖。
 """
@@ -26,7 +28,10 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import threading
+import uuid
 import zipfile
+from contextlib import contextmanager
 from datetime import datetime
 
 DB_MEMBER = "moneybook.db"
@@ -41,9 +46,27 @@ APP_ID = "com.moneybook.desktop"
 MAX_UNCOMPRESSED_BYTES = 2 * 1024 ** 3
 MAX_MEMBERS = 20000
 
+# 进程内互斥：备份、还原、崩溃恢复、启动迁移共用（RLock 允许同线程重入）
+DATA_LOCK = threading.RLock()
+
+_WINDOWS_RESERVED = ({"CON", "PRN", "AUX", "NUL"}
+                     | {"COM%d" % i for i in range(1, 10)}
+                     | {"LPT%d" % i for i in range(1, 10)})
+
 
 class RestoreError(RuntimeError):
-    """备份包不可用或还原过程被拒绝。"""
+    """备份包不可用、还原被拒绝或进程内已有还原在进行。"""
+
+
+@contextmanager
+def operation_lock(action, blocking=False):
+    """进程内互斥。blocking=False 时有其他操作则立即拒绝第二个操作。"""
+    if not DATA_LOCK.acquire(blocking=blocking):
+        raise RestoreError("已有还原/备份/迁移正在进行，请稍后重试（%s）" % action)
+    try:
+        yield
+    finally:
+        DATA_LOCK.release()
 
 
 # ---------------------------------------------------------------
@@ -91,9 +114,7 @@ def checkpoint_truncate(db_path):
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     finally:
         conn.close()
-    wal = db_path + "-wal"
-    if os.path.exists(wal) and os.path.getsize(wal) > 0:
-        raise RestoreError("数据库 WAL 未能合并（-wal 仍有数据），请关闭其他 MoneyBook 实例后重试")
+    assert_no_wal(db_path)
 
 
 def assert_no_wal(path):
@@ -102,19 +123,30 @@ def assert_no_wal(path):
         raise RestoreError("临时库仍存在未合并的 WAL：%s" % wal)
 
 
-def _remove_sidecars(path):
-    for suffix in ("-wal", "-shm"):
-        _cleanup_path(path + suffix)
+def _remove_strict(path):
+    """删除文件/目录；失败或残留必须报错，不静默吞。"""
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    elif os.path.exists(path):
+        os.remove(path)
+    if os.path.exists(path):
+        raise RestoreError("无法清理路径：%s" % path)
 
 
 def _cleanup_path(path):
-    if os.path.isdir(path) and not os.path.islink(path):
-        shutil.rmtree(path, ignore_errors=True)
-    elif os.path.exists(path):
-        try:
+    """尽力清理临时文件（不用于 .bak / 标记等必须成功的路径）。"""
+    try:
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path, ignore_errors=True)
+        elif os.path.exists(path):
             os.remove(path)
-        except OSError:
-            pass
+    except OSError:
+        pass
+
+
+def _remove_sidecars(path):
+    for suffix in ("-wal", "-shm"):
+        _cleanup_path(path + suffix)
 
 
 def _online_copy(src_path, dest_path):
@@ -132,14 +164,27 @@ def _online_copy(src_path, dest_path):
         src.close()
 
 
+def _safe_component(part):
+    if ":" in part:
+        raise RestoreError("备份包包含非法路径组件：%s" % part)
+    if part != part.rstrip(" ."):
+        raise RestoreError("备份包路径组件不允许尾随点/空格：%s" % part)
+    if part.split(".")[0].upper() in _WINDOWS_RESERVED:
+        raise RestoreError("备份包路径使用了 Windows 保留名：%s" % part)
+
+
 def _safe_member_name(name):
-    """规范化并拒绝绝对路径 / 上跳 / 盘符，防 zip 路径穿越。"""
+    """规范化并拒绝绝对路径 / 上跳 / 盘符 / ADS / 保留名，防 zip 路径穿越。"""
     raw = name.replace("\\", "/")
     if raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
         raise RestoreError("备份包包含非法路径：%s" % name)
     parts = [p for p in raw.split("/") if p not in ("", ".")]
-    if any(p == ".." for p in parts):
-        raise RestoreError("备份包包含非法路径：%s" % name)
+    if not parts:
+        raise RestoreError("备份包包含空路径：%s" % name)
+    for part in parts:
+        if part == "..":
+            raise RestoreError("备份包包含上跳路径：%s" % name)
+        _safe_component(part)
     return "/".join(parts)
 
 
@@ -156,10 +201,17 @@ def _validated_infos(zf):
     return infos
 
 
-def _extract_to(zf, info, dest_path):
-    os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
+def _extract_to(zf, info, dest_path, root):
+    root_abs = os.path.abspath(root)
+    dest_abs = os.path.abspath(dest_path)
+    try:
+        if os.path.commonpath([root_abs, dest_abs]) != root_abs:
+            raise RestoreError("解压目标越界：%s" % dest_path)
+    except ValueError:
+        raise RestoreError("解压目标与根目录不在同一卷：%s" % dest_path)
+    os.makedirs(os.path.dirname(dest_abs) or ".", exist_ok=True)
     written = 0
-    with zf.open(info) as src, open(dest_path, "wb") as out:
+    with zf.open(info) as src, open(dest_abs, "wb") as out:
         while True:
             chunk = src.read(64 * 1024)
             if not chunk:
@@ -191,65 +243,117 @@ def _update_marker(path, **changes):
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
+        if not isinstance(data, dict):
+            data = {}
     except (OSError, ValueError):
         data = {}
     data.update(changes)
     _write_marker(path, data)
 
 
-def recover_pending_restore(db_path, attachments_dir):
-    """检测并回滚未完成的还原。返回是否发生了回滚。
+def _trusted_path(path, data_dir):
+    if not isinstance(path, str) or not path:
+        return False
+    try:
+        return os.path.commonpath([os.path.abspath(path), data_dir]) == data_dir
+    except ValueError:
+        return False
 
-    策略：只有确认切换已开始（phase=switching/attachments）或主库缺失时才用
-    .bak 回滚；仅准备好但未切换（phase=prepared）时不动现库，只清理临时文件。
-    """
+
+def _recover_locked(db_path, attachments_dir):
+    """按 marker 记录执行恢复；只碰本事务路径，不猜旧 .bak。"""
     marker = marker_path(db_path)
     if not os.path.exists(marker):
         return False
+
     try:
         with open(marker, encoding="utf-8") as f:
             data = json.load(f)
-        if not isinstance(data, dict):
-            data = {}
+        if not isinstance(data, dict) or not data:
+            raise ValueError("empty marker")
     except (OSError, ValueError):
-        data = {}
+        # 标记损坏/为空：不基于任何 .bak 猜测；主库在则只清理标记与临时文件
+        if not os.path.exists(db_path):
+            raise RestoreError(
+                "检测到损坏的还原标记且主库缺失，请人工检查数据目录：%s"
+                % os.path.dirname(os.path.abspath(db_path)))
+        _cleanup_path(db_path + DB_TMP_SUFFIX)
+        _cleanup_path(attachments_dir + DB_TMP_SUFFIX)
+        _remove_strict(marker)
+        return True
 
-    live_exists = os.path.exists(db_path)
-    phase = data.get("phase") or ("prepared" if live_exists else "switching")
-    db_bak = db_path + ".bak"
-    att_bak = attachments_dir + ".bak"
+    data_dir = os.path.dirname(os.path.abspath(db_path))
+    phase = data.get("phase")
+    if phase in ("switching", "attachments"):
+        db_bak = data.get("db_bak")
+        if data.get("db_renamed") and _trusted_path(db_bak, data_dir) and os.path.exists(db_bak):
+            os.replace(db_bak, db_path)          # 直接覆盖，不先删当前库
+            _remove_sidecars(db_path)
 
-    if os.path.exists(db_bak) and (phase in ("switching", "attachments") or not live_exists):
-        if live_exists:
-            _cleanup_path(db_path)
-        _remove_sidecars(db_path)
-        os.replace(db_bak, db_path)
+        att_bak = data.get("attachments_bak")
+        if (data.get("att_renamed") and _trusted_path(att_bak, data_dir)
+                and os.path.isdir(att_bak)):
+            try:
+                os.replace(att_bak, attachments_dir)   # 先尝试直接覆盖
+            except OSError:
+                if os.path.isdir(attachments_dir):
+                    # 目录无法直接覆盖：把当前（新）目录移开保留，再把旧目录换回
+                    aside = (attachments_dir + ".restore-failed."
+                             + str(data.get("run_id") or "unknown"))
+                    os.replace(attachments_dir, aside)
+                os.replace(att_bak, attachments_dir)
 
-    if os.path.isdir(att_bak):
-        if os.path.isdir(attachments_dir):
-            shutil.rmtree(attachments_dir)
-        os.replace(att_bak, attachments_dir)
-
-    for key in ("work", "db_tmp", "att_tmp"):
+    work = data.get("work")
+    if isinstance(work, str) and work:
+        try:
+            temp_root = os.path.abspath(tempfile.gettempdir())
+            if os.path.commonpath([os.path.abspath(work), temp_root]) == temp_root:
+                _cleanup_path(work)
+        except ValueError:
+            pass
+    for key in ("db_tmp", "att_tmp"):
         value = data.get(key)
-        if isinstance(value, str) and value:
+        if _trusted_path(value, data_dir):
             _cleanup_path(value)
     _cleanup_path(db_path + DB_TMP_SUFFIX)
     _cleanup_path(attachments_dir + DB_TMP_SUFFIX)
-    _cleanup_path(marker)
+    _remove_strict(marker)
     return True
+
+
+def recover_pending_restore(db_path, attachments_dir, blocking=True):
+    """检测并恢复未完成的还原。返回是否处理过 marker。"""
+    with operation_lock("恢复未完成还原", blocking=blocking):
+        return _recover_locked(db_path, attachments_dir)
 
 
 # ---------------------------------------------------------------
 # 备份
 # ---------------------------------------------------------------
 
+def _check_dest_outside(dest_path, folder):
+    dest = os.path.realpath(dest_path)
+    root = os.path.realpath(folder)
+    try:
+        inside = os.path.commonpath([dest, root]) == root
+    except ValueError:
+        inside = False
+    if inside:
+        raise ValueError("备份文件不能放在数据附件目录内：%s" % dest_path)
+    return dest
+
+
 def create_backup(dest_path, db_path, attachments_dir, schema_version):
     """生成 zip 备份，返回 dest_path。先写临时文件再原子替换，失败不留半包。"""
+    with operation_lock("备份", blocking=False):
+        return _create_backup_locked(dest_path, db_path, attachments_dir, schema_version)
+
+
+def _create_backup_locked(dest_path, db_path, attachments_dir, schema_version):
     dest_path = os.path.abspath(dest_path)
-    if os.path.realpath(dest_path) in (os.path.realpath(db_path),
-                                       os.path.realpath(attachments_dir)):
-        raise ValueError("备份文件不能与数据库/附件目录同路径")
+    if os.path.realpath(dest_path) == os.path.realpath(db_path):
+        raise ValueError("备份文件不能与当前数据库同路径")
+    _check_dest_outside(dest_path, attachments_dir)
 
     parent = os.path.dirname(dest_path) or "."
     os.makedirs(parent, exist_ok=True)
@@ -296,7 +400,7 @@ def create_backup(dest_path, db_path, attachments_dir, schema_version):
         return dest_path
     finally:
         if tmp_zip and os.path.exists(tmp_zip):
-            os.remove(tmp_zip)
+            _cleanup_path(tmp_zip)
         shutil.rmtree(work, ignore_errors=True)
 
 
@@ -304,27 +408,44 @@ def create_backup(dest_path, db_path, attachments_dir, schema_version):
 # 还原
 # ---------------------------------------------------------------
 
-def _switch_prepared(tmp_db, db_path, tmp_att, attachments_dir, marker):
-    """切换阶段：旧库/附件 rename 为 .bak，临时文件一次 replace 上线。"""
-    db_bak = db_path + ".bak"
-    att_bak = attachments_dir + ".bak"
+def _switch_prepared(run_id, tmp_db, db_path, tmp_att, attachments_dir, marker):
+    """切换阶段：旧库/附件 rename 为本次唯一 .bak.<run_id>，临时文件一次 replace 上线。"""
+    db_bak = db_path + ".bak." + run_id
+    att_bak = attachments_dir + ".bak." + run_id
 
-    _cleanup_path(db_bak)
-    _remove_sidecars(db_bak)
-    _update_marker(marker, phase="switching")
+    _update_marker(marker, phase="switching", db_renamed=False)
     if os.path.exists(db_path):
+        _update_marker(marker, db_renamed=True)
         os.replace(db_path, db_bak)
     _remove_sidecars(db_path)
     os.replace(tmp_db, db_path)
 
     if tmp_att is not None:
-        _update_marker(marker, phase="attachments")
-        _cleanup_path(att_bak)
+        _update_marker(marker, phase="attachments", att_renamed=False)
         if os.path.isdir(attachments_dir):
+            _update_marker(marker, att_renamed=True)
             os.replace(attachments_dir, att_bak)
         os.replace(tmp_att, attachments_dir)
 
-    os.remove(marker)
+    # 先标记已提交，再删标记；避免删除失败导致下次启动误回滚
+    _update_marker(marker, phase="committed")
+    _remove_strict(marker)
+
+
+def _promote_backup(run_id, db_path, attachments_dir):
+    """把本次唯一 .bak.<run_id> 提升为稳定 .bak；清理旧 .bak 失败必须报错。"""
+    unique_db = db_path + ".bak." + run_id
+    stable_db = db_path + ".bak"
+    if os.path.exists(unique_db):
+        _remove_strict(stable_db)
+        os.replace(unique_db, stable_db)
+
+    unique_att = attachments_dir + ".bak." + run_id
+    stable_att = attachments_dir + ".bak"
+    if os.path.isdir(unique_att):
+        if os.path.isdir(stable_att):
+            _remove_strict(stable_att)
+        os.replace(unique_att, stable_att)
 
 
 def restore_backup(src_path, db_path, attachments_dir, schema_version, migrate=None):
@@ -333,6 +454,12 @@ def restore_backup(src_path, db_path, attachments_dir, schema_version, migrate=N
     migrate(temp_db_path, work_dir)：在切换前对临时库执行 schema 迁移。
     任何校验/迁移失败都不会触碰现库；切换阶段失败会立即回滚。
     """
+    with operation_lock("还原", blocking=False):
+        return _restore_backup_locked(
+            src_path, db_path, attachments_dir, schema_version, migrate)
+
+
+def _restore_backup_locked(src_path, db_path, attachments_dir, schema_version, migrate):
     src_path = os.path.abspath(src_path)
     if not os.path.exists(src_path):
         raise FileNotFoundError("备份文件不存在：%s" % src_path)
@@ -343,10 +470,11 @@ def restore_backup(src_path, db_path, attachments_dir, schema_version, migrate=N
     tmp_db = db_path + DB_TMP_SUFFIX
     tmp_att = attachments_dir + DB_TMP_SUFFIX
     work = tempfile.mkdtemp(prefix="moneybook-restore-")
+    run_id = uuid.uuid4().hex
     try:
         # 若上次还原中断，先清理/回滚，避免叠加两个标记
         if os.path.exists(marker):
-            recover_pending_restore(db_path, attachments_dir)
+            _recover_locked(db_path, attachments_dir)
         _cleanup_path(tmp_db)
         _cleanup_path(tmp_att)
 
@@ -361,7 +489,7 @@ def restore_backup(src_path, db_path, attachments_dir, schema_version, migrate=N
                 if db_info is None:
                     raise RestoreError("备份包缺少 %s" % DB_MEMBER)
                 extracted = os.path.join(work, DB_MEMBER)
-                _extract_to(zf, db_info, extracted)
+                _extract_to(zf, db_info, extracted, work)
                 restored_db = extracted
 
                 os.makedirs(tmp_att, exist_ok=True)
@@ -372,7 +500,7 @@ def restore_backup(src_path, db_path, attachments_dir, schema_version, migrate=N
                     rel = _safe_member_name(info.filename)[len(prefix):]
                     if not rel:
                         continue
-                    _extract_to(zf, info, os.path.join(tmp_att, *rel.split("/")))
+                    _extract_to(zf, info, os.path.join(tmp_att, *rel.split("/")), tmp_att)
                 prepared_attachments = tmp_att
 
         # 校验 + 迁移全部在临时库完成，现库保持不动
@@ -393,25 +521,30 @@ def restore_backup(src_path, db_path, attachments_dir, schema_version, migrate=N
             checkpoint_truncate(db_path)
 
         _write_marker(marker, {
+            "run_id": run_id,
             "phase": "prepared",
+            "db_renamed": False,
+            "att_renamed": False,
             "started_at": datetime.now().isoformat(timespec="seconds"),
             "db": db_path,
-            "db_bak": db_path + ".bak",
+            "db_bak": db_path + ".bak." + run_id,
             "attachments": attachments_dir,
-            "attachments_bak": attachments_dir + ".bak",
+            "attachments_bak": attachments_dir + ".bak." + run_id,
             "db_tmp": tmp_db,
             "att_tmp": tmp_att,
             "work": work,
         })
         try:
-            _switch_prepared(tmp_db, db_path, prepared_attachments, attachments_dir, marker)
+            _switch_prepared(run_id, tmp_db, db_path, prepared_attachments,
+                             attachments_dir, marker)
         except BaseException:
             # 立即回滚；失败则留给下次 init_db() 的 recover_pending_restore()
             try:
-                recover_pending_restore(db_path, attachments_dir)
+                _recover_locked(db_path, attachments_dir)
             except Exception:
                 pass
             raise
+        _promote_backup(run_id, db_path, attachments_dir)
     finally:
         shutil.rmtree(work, ignore_errors=True)
         if not os.path.exists(marker):
