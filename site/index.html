@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MoneyBook · 学生向本地记账与数据管理桌面应用</title>
+  <meta name="description" content="MoneyBook 是一款面向学生的 Windows 本地桌面应用：记账、库存、收藏夹、密码本，外加可吸附屏幕边缘的悬浮文件中转小窗。数据只保存在你的电脑里。">
+  <link rel="canonical" href="https://ilovemaomao.xyz/">
+  <meta name="theme-color" content="#0B0B0C">
+  <meta name="color-scheme" content="dark">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="MoneyBook">
+  <meta property="og:title" content="MoneyBook · 把日常的小事，收进一个窗口">
+  <meta property="og:description" content="记账、库存、收藏夹、密码本，还有一个悬浮文件中转小窗。Windows 10 / 11，本地存储，不联网。">
+  <meta property="og:url" content="https://ilovemaomao.xyz/">
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/css/style.css">
+  <noscript>
+    <style>
+      @media (max-width: 860px) {
+        .site-nav { display: flex; position: static; flex-direction: row; flex-wrap: wrap; padding: 0; border: 0; background: none; }
+        .nav-toggle { display: none; }
+      }
+    </style>
+  </noscript>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+
+  <header class="site-header" id="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="#top" aria-label="MoneyBook 首页">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4.5 5.5A1.5 1.5 0 0 1 6 4h11.5a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H6a1.5 1.5 0 0 1-1.5-1.5z"/>
+            <path d="M8 4v16"/>
+            <path d="M12 8.5h4M12 12h4"/>
+          </svg>
+        </span>
+        <span class="brand-name">MoneyBook</span>
+        <span class="brand-version">v0.3</span>
+      </a>
+
+      <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">
+        <span class="nav-toggle-label">菜单</span>
+        <span class="nav-toggle-icon" aria-hidden="true"><i></i><i></i></span>
+      </button>
+
+      <nav class="site-nav" id="site-nav" aria-label="主导航">
+        <a href="#features">功能</a>
+        <a href="#requirements">系统要求</a>
+        <a href="#privacy">隐私</a>
+        <a href="#faq">FAQ</a>
+        <a class="nav-cta" href="#download">下载</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" id="top">
+      <div class="wrap hero-grid">
+        <div class="hero-copy">
+          <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Windows 10 / 11 · 学生向 · 本地优先</p>
+          <h1>把日常的小事，<br>收进<span class="accent">一个窗口</span>。</h1>
+          <p class="lede">MoneyBook 是一款面向学生的本地桌面应用：记账、库存、收藏夹、密码本，外加一个能吸附屏幕边缘的悬浮文件中转小窗。安装即用，数据只留在你的电脑里。</p>
+
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#download">
+              获取 MoneyBook
+              <svg class="btn-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 10h12M11 5l5 5-5 5"/>
+              </svg>
+            </a>
+            <a class="btn btn-ghost" href="#features">看看功能</a>
+          </div>
+
+          <dl class="stats">
+            <div class="stat">
+              <dt>核心模块</dt>
+              <dd>4<span>个</span></dd>
+            </div>
+            <div class="stat">
+              <dt>悬浮小窗</dt>
+              <dd>1<span>个</span></dd>
+            </div>
+            <div class="stat">
+              <dt>云端上传</dt>
+              <dd>0<span>次</span></dd>
+            </div>
+          </dl>
+
+          <p class="hero-note">当前版本 v0.3 · 2026-12-27 更新 · 安装包即将上线</p>
+        </div>
+
+        <div class="hero-visual" aria-hidden="true">
+          <div class="app-mock">
+            <div class="mock-top">
+              <span class="mock-brand"><i></i>MoneyBook</span>
+              <span class="mock-badge">v0.3</span>
+            </div>
+            <div class="mock-body">
+              <p class="mock-label">本月生活费余额</p>
+              <p class="mock-balance">¥1,180<span>.00</span></p>
+              <div class="mock-split">
+                <span class="pos">收入 +¥1,500.00</span>
+                <span>支出 −¥320.00</span>
+              </div>
+              <div class="mock-budget">
+                <div class="mock-budget-head"><span>预算 32%</span><span>还剩 ¥680</span></div>
+                <div class="bar"><i style="width:32%"></i></div>
+              </div>
+              <div class="mock-chart">
+                <div class="mock-chart-head"><span>本月支出构成</span><span>共 ¥320.00</span></div>
+                <div class="chart-row"><span class="chart-name">餐饮</span><span class="chart-bar"><i style="width:92%"></i></span><span class="chart-val">59%</span></div>
+                <div class="chart-row"><span class="chart-name">交通</span><span class="chart-bar"><i style="width:40%;opacity:.74"></i></span><span class="chart-val">19%</span></div>
+                <div class="chart-row"><span class="chart-name">学习</span><span class="chart-bar"><i style="width:30%;opacity:.55"></i></span><span class="chart-val">16%</span></div>
+                <div class="chart-row"><span class="chart-name">其他</span><span class="chart-bar"><i style="width:14%;opacity:.34"></i></span><span class="chart-val">6%</span></div>
+              </div>
+            </div>
+            <div class="mock-nav">
+              <span>仪表盘</span>
+              <span class="active">记账</span>
+              <span>库存</span>
+              <span>收藏夹</span>
+              <span>密码本</span>
+              <span class="mock-pill">＋ 记一笔</span>
+            </div>
+          </div>
+          <div class="float-chip"><span></span>悬浮小窗 · 已吸附</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="features">
+      <div class="wrap">
+        <header class="section-head">
+          <p class="kicker">01 — 功能亮点</p>
+          <h2>四个模块，一个窗口，<span class="accent">刚好够用</span>。</h2>
+          <p class="section-sub">不堆功能，也不要求你学一套新术语。打开就能记，关掉就安静。</p>
+        </header>
+
+        <div class="feature-grid">
+          <article class="feature feature-half">
+            <span class="feature-no">01</span>
+            <div class="feature-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 7.5A2.5 2.5 0 0 1 6.5 5H18a2 2 0 0 1 2 2v10.5a1.5 1.5 0 0 1-1.5 1.5H6.5A2.5 2.5 0 0 1 4 16.5z"/>
+                <path d="M4 8h16M16 12.5h2.5"/>
+              </svg>
+            </div>
+            <h3>记账</h3>
+            <p>收支、账户、标签与凭证图片一次记清。大号余额配月度预算，生活费还剩多少不用算。</p>
+            <ul class="tags">
+              <li>月度余额</li>
+              <li>预算提醒</li>
+              <li>凭证图片</li>
+              <li>CSV 导出</li>
+            </ul>
+          </article>
+
+          <article class="feature feature-half">
+            <span class="feature-no">02</span>
+            <div class="feature-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 8.5 12 4l8 4.5v7L12 20l-8-4.5z"/>
+                <path d="M4 8.5 12 13l8-4.5M12 13v7"/>
+              </svg>
+            </div>
+            <h3>库存</h3>
+            <p>囤货、借还、物品清单三合一。数量、单位、位置一眼可见，快用完时给你提醒。</p>
+            <ul class="tags">
+              <li>低库存提醒</li>
+              <li>借还记录</li>
+              <li>物品清单</li>
+            </ul>
+          </article>
+
+          <article class="feature feature-third">
+            <span class="feature-no">03</span>
+            <div class="feature-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M6 4.5h12a1 1 0 0 1 1 1V19a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V5.5a1 1 0 0 1 1-1z"/>
+                <path d="M8.5 4.5v15M11.5 9h4M11.5 12.5h4"/>
+              </svg>
+            </div>
+            <h3>收藏夹</h3>
+            <p>把常用网页连同标题、简介和标签收在一起，搜索后一键交给默认浏览器打开。</p>
+            <ul class="tags">
+              <li>标签整理</li>
+              <li>搜索</li>
+              <li>浏览器打开</li>
+            </ul>
+          </article>
+
+          <article class="feature feature-third">
+            <span class="feature-no">04</span>
+            <div class="feature-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="4.5" y="10" width="15" height="9.5" rx="2"/>
+                <path d="M8 10V7.5a4 4 0 0 1 8 0V10M12 14v2"/>
+              </svg>
+            </div>
+            <h3>密码本</h3>
+            <p>主密码解锁，密码以圆点显示、复制后自动隐藏。闲置 5 分钟自动锁定，离开座位也安心。</p>
+            <ul class="tags">
+              <li>AES-256-GCM</li>
+              <li>自动锁定</li>
+              <li>密码生成器</li>
+            </ul>
+          </article>
+
+          <article class="feature feature-third">
+            <span class="feature-no">05</span>
+            <div class="feature-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3.5" y="5" width="12" height="9" rx="1.5"/>
+                <rect x="13.5" y="10" width="7" height="9" rx="1.5"/>
+                <path d="M7 8.5h5"/>
+              </svg>
+            </div>
+            <h3>悬浮小窗</h3>
+            <p>跟随主应用启动的文件中转站：拖文件进来、批量选中，复制或移动到常用文件夹，同名自动改名。</p>
+            <ul class="tags">
+              <li>吸附边缘</li>
+              <li>复制 / 移动</li>
+              <li>记住位置</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="requirements">
+      <div class="wrap split">
+        <div class="split-main">
+          <header class="section-head section-head-left">
+            <p class="kicker">02 — 系统要求</p>
+            <h2>一台普通的 Windows 电脑，<br>就能跑起来。</h2>
+            <p class="section-sub">不需要额外安装 Python，也不要求独立显卡或常驻网络。</p>
+          </header>
+
+          <ul class="req-list">
+            <li><span>操作系统</span><strong>Windows 10 / 11（64 位）</strong></li>
+            <li><span>处理器 / 内存</span><strong>近十年的普通电脑即可</strong></li>
+            <li><span>磁盘空间</span><strong>安装包与本地数据，体积以发布页为准</strong></li>
+            <li><span>运行环境</span><strong>安装包自带运行时，无需 Python</strong></li>
+            <li><span>显示</span><strong>最小窗口 900 × 600，支持高 DPI</strong></li>
+          </ul>
+          <p class="fineprint">安装包仍在打包与 Windows 真机验证中，最终要求以正式版发布页为准。</p>
+        </div>
+
+        <aside class="version-card" aria-label="版本信息">
+          <p class="kicker">当前版本</p>
+          <p class="version-big">v0.3</p>
+          <p class="version-meta">开发预览 · 2026-12-27 更新</p>
+          <dl class="version-list">
+            <div><dt>发布状态</dt><dd><span class="status-dot" aria-hidden="true"></span>安装包准备中</dd></div>
+            <div><dt>分发方式</dt><dd>Windows 64 位安装包</dd></div>
+            <div><dt>下载渠道</dt><dd>本站 / GitHub Releases</dd></div>
+          </dl>
+          <a class="text-link" href="https://github.com/ZEROIovo/moneybook/releases" target="_blank" rel="noopener noreferrer">在 GitHub 查看发布记录<span aria-hidden="true"> ↗</span></a>
+        </aside>
+      </div>
+    </section>
+
+    <section class="section" id="privacy">
+      <div class="wrap">
+        <div class="privacy-panel">
+          <header class="section-head section-head-left">
+            <p class="kicker">03 — 隐私</p>
+            <h2>你的数据，<span class="accent">只属于你的电脑</span>。</h2>
+            <p class="section-sub">没有账号，没有云端，也没有「为了改进产品」的数据收集。</p>
+          </header>
+
+          <div class="privacy-grid">
+            <div class="privacy-item">
+              <span class="privacy-index">A</span>
+              <h3>本地存储</h3>
+              <p>记账、库存、收藏夹与密码本都写入本机 SQLite 单文件数据库，凭证图片保存在本地附件目录。卸载应用不会替你「清理云端」。</p>
+            </div>
+            <div class="privacy-item">
+              <span class="privacy-index">B</span>
+              <h3>不需要联网</h3>
+              <p>断网也能完整使用。收藏夹里的网址只在你点击时交给系统浏览器打开，应用本身不上传任何记录。</p>
+            </div>
+            <div class="privacy-item">
+              <span class="privacy-index">C</span>
+              <h3>密码本加密</h3>
+              <p>密码以 AES-256-GCM 加密保存，密钥由主密码经 PBKDF2-SHA256（200,000 次迭代）派生；闲置 5 分钟自动锁定。</p>
+            </div>
+          </div>
+
+          <p class="privacy-foot">本站是纯静态页面：不加载第三方脚本、字体或统计代码，也不设置 Cookie。</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="download">
+      <div class="wrap">
+        <div class="download-card">
+          <div class="download-copy">
+            <p class="kicker">04 — 下载</p>
+            <h2>MoneyBook <span class="accent">v0.3</span></h2>
+            <p class="download-lede">Windows 10 / 11 · 64 位。安装包正在打包与真机验收，完成后会在这里提供下载与 SHA-256 校验值。</p>
+            <div class="download-actions">
+              <button class="btn btn-primary is-disabled" type="button" disabled aria-describedby="download-note">即将上线</button>
+              <a class="btn btn-ghost" href="https://github.com/ZEROIovo/moneybook/releases" target="_blank" rel="noopener noreferrer">GitHub Releases<span aria-hidden="true"> ↗</span></a>
+            </div>
+            <p class="fineprint" id="download-note">暂不提供安装包。请只从本站或官方 GitHub 仓库获取，避免第三方修改版。</p>
+          </div>
+
+          <dl class="download-meta">
+            <div><dt>版本</dt><dd>v0.3</dd></div>
+            <div><dt>更新日期</dt><dd>2026-12-27</dd></div>
+            <div><dt>平台</dt><dd>Windows x64</dd></div>
+            <div><dt>安装包大小</dt><dd>待定</dd></div>
+          </dl>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="faq">
+      <div class="wrap">
+        <header class="section-head">
+          <p class="kicker">05 — FAQ</p>
+          <h2>你可能想先问的<span class="accent">几件事</span>。</h2>
+        </header>
+
+        <div class="faq-list">
+          <details open>
+            <summary>数据存在哪里？</summary>
+            <p>打包版保存在 <code>%LOCALAPPDATA%\MoneyBook</code>：数据库是其中的 <code>moneybook.db</code>，凭证图片在 <code>moneybook_attachments\</code>。用源码运行时，数据放在项目目录下。</p>
+          </details>
+          <details>
+            <summary>怎么备份和恢复？</summary>
+            <p>应用内提供整库备份与恢复：一键导出包含数据库和附件的压缩包，换电脑或重装时导入同一个包即可。也可以先退出应用，再直接复制上面两个路径做冷备份。</p>
+          </details>
+          <details>
+            <summary>需要联网吗？会上传我的数据吗？</summary>
+            <p>不需要联网，也不会上传。应用没有账号、云同步、遥测或广告。只有你在收藏夹主动点击网址时，才会交给系统浏览器打开。</p>
+          </details>
+          <details>
+            <summary>忘记主密码怎么办？</summary>
+            <p>主密码不会保存在任何地方，忘记后密码本数据无法恢复。这是 AES-256-GCM 真加密的代价，建议把主密码写在你信任的离线位置。</p>
+          </details>
+          <details>
+            <summary>悬浮小窗到底是什么？</summary>
+            <p>它是跟随主应用一起启动的置顶小窗，用来暂存待整理的文件：支持批量选择、复制 / 移动、常用文件夹快捷按钮、同名自动重命名，还会记住位置并吸附到屏幕边缘。</p>
+          </details>
+          <details>
+            <summary>支持 macOS 或 Linux 吗？</summary>
+            <p>目前只面向 Windows 10 / 11 64 位。界面基于 Flet，理论上有移植空间，但不在当前计划内。</p>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div class="footer-brand">
+        <a class="brand" href="#top" aria-label="回到顶部">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4.5 5.5A1.5 1.5 0 0 1 6 4h11.5a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H6a1.5 1.5 0 0 1-1.5-1.5z"/>
+              <path d="M8 4v16"/>
+              <path d="M12 8.5h4M12 12h4"/>
+            </svg>
+          </span>
+          <span class="brand-name">MoneyBook</span>
+        </a>
+        <p>学生向本地数据管理桌面应用。</p>
+      </div>
+
+      <nav class="footer-links" aria-label="页脚导航">
+        <a href="#features">功能</a>
+        <a href="#requirements">系统要求</a>
+        <a href="#privacy">隐私</a>
+        <a href="#download">下载</a>
+        <a href="#faq">FAQ</a>
+        <a href="https://github.com/ZEROIovo/moneybook" target="_blank" rel="noopener noreferrer">GitHub<span aria-hidden="true"> ↗</span></a>
+      </nav>
+
+      <p class="footer-meta">© 2026 MoneyBook · ilovemaomao.xyz<br>本页为静态站点，无 Cookie、无第三方请求。</p>
+    </div>
+  </footer>
+
+  <script src="/assets/js/main.js" defer></script>
+</body>
+</html>
