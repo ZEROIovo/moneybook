@@ -95,7 +95,11 @@ def make_legacy_db(path):
         )
         conn.executemany(
             "INSERT INTO ledger_category(name, type, is_default) VALUES (?,?,1)",
-            [("餐饮", "expense"), ("生活费", "income")],
+            # v1.1 实际写入的 13 条：收入「其他」被 name 全局 UNIQUE 丢弃
+            [("餐饮", "expense"), ("交通", "expense"), ("购物", "expense"),
+             ("文具", "expense"), ("娱乐", "expense"), ("学习", "expense"),
+             ("话费", "expense"), ("日用", "expense"), ("其他", "expense"),
+             ("生活费", "income"), ("兼职", "income"), ("奖学金", "income"), ("红包", "income")],
         )
         conn.execute("INSERT INTO ledger_budget(month, amount) VALUES ('2026-02', 800)")
         conn.executemany(
@@ -121,6 +125,41 @@ def make_legacy_db(path):
         conn.executemany("INSERT INTO setting(key, value) VALUES (?,?)",
                          [("theme", "dark"), ("panel_enabled", "0")])
         conn.commit()
+    finally:
+        conn.close()
+
+
+def make_v2_db(path):
+    """生成一个 M1 首版 v2 库：13 条默认分类 + 1 条自定义分类，user_version=2。"""
+    make_legacy_db(path)
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("ALTER TABLE ledger ADD COLUMN updated_at TEXT")
+        conn.execute("ALTER TABLE secret ADD COLUMN enc_version INTEGER NOT NULL DEFAULT 1")
+        conn.executescript("""
+        CREATE INDEX IF NOT EXISTS idx_ledger_date ON ledger(date);
+        CREATE INDEX IF NOT EXISTS idx_ledger_month_type ON ledger(date, type);
+        CREATE INDEX IF NOT EXISTS idx_inventory_log_item ON inventory_log(item_id);
+        CREATE INDEX IF NOT EXISTS idx_loan_item ON loan(item_id);
+        CREATE INDEX IF NOT EXISTS idx_secret_title ON secret(title);
+        CREATE TABLE IF NOT EXISTS panel_target (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL,
+            label TEXT, sort INTEGER NOT NULL DEFAULT 0);
+        """)
+        conn.execute(
+            "INSERT OR IGNORE INTO ledger_category(name, type, is_default) "
+            "VALUES ('自定义', 'expense', 0)")
+        conn.execute("PRAGMA user_version = 2")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def category_rows(path):
+    conn = sqlite3.connect(path)
+    try:
+        return [tuple(r) for r in conn.execute(
+            "SELECT id, name, type, is_default FROM ledger_category ORDER BY id")]
     finally:
         conn.close()
 
@@ -184,9 +223,13 @@ class MigrationTests(unittest.TestCase):
 
             db.init_db()
 
-            self.assertEqual(user_version(db.DB_PATH), 2)
+            self.assertEqual(user_version(db.DB_PATH), 3)
             self.assertEqual(integrity(db.DB_PATH), "ok")
-            self.assertEqual(row_counts(db.DB_PATH), before)
+            after = row_counts(db.DB_PATH)
+            # 业务表行数必须完全一致；ledger_category 因修复约束会补回收入「其他」
+            self.assertEqual({k: v for k, v in after.items() if k != "ledger_category"},
+                             {k: v for k, v in before.items() if k != "ledger_category"})
+            self.assertEqual(after["ledger_category"], 14)
             self.assertIn("updated_at", table_columns(db.DB_PATH, "ledger"))
             self.assertIn("enc_version", table_columns(db.DB_PATH, "secret"))
 
@@ -197,6 +240,9 @@ class MigrationTests(unittest.TestCase):
                     "SELECT name FROM sqlite_master WHERE type='index'")}
                 tables = {r[0] for r in conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table'")}
+                others = conn.execute(
+                    "SELECT type, COUNT(*) FROM ledger_category WHERE name='其他' GROUP BY type"
+                ).fetchall()
             finally:
                 conn.close()
             self.assertEqual(versions, {1})  # 旧密文标记为 v1
@@ -204,8 +250,7 @@ class MigrationTests(unittest.TestCase):
                         "idx_loan_item", "idx_secret_title"):
                 self.assertIn(idx, indexes)
             self.assertIn("panel_target", tables)
-            # 旧库已有分类，不应再插入预设
-            self.assertEqual(row_counts(db.DB_PATH)["ledger_category"], 2)
+            self.assertEqual(dict(others), {"expense": 1, "income": 1})
 
     def test_repeated_init_is_idempotent(self):
         with Sandbox() as box:
@@ -215,7 +260,7 @@ class MigrationTests(unittest.TestCase):
             for _ in range(3):
                 db.init_db()
             self.assertEqual(schema_signature(db.DB_PATH), baseline)
-            self.assertEqual(user_version(db.DB_PATH), 2)
+            self.assertEqual(user_version(db.DB_PATH), 3)
 
     def test_failed_migration_keeps_original(self):
         with Sandbox() as box:
@@ -238,13 +283,13 @@ class MigrationTests(unittest.TestCase):
 
             # 恢复注册表后可正常升级
             db.init_db()
-            self.assertEqual(user_version(db.DB_PATH), 2)
-            self.assertEqual(row_counts(db.DB_PATH), before)
+            self.assertEqual(user_version(db.DB_PATH), 3)
+            self.assertEqual(row_counts(db.DB_PATH)["ledger_category"], 14)
 
     def test_new_database_schema_and_seed(self):
         with Sandbox() as box:
             db.init_db()
-            self.assertEqual(user_version(db.DB_PATH), 2)
+            self.assertEqual(user_version(db.DB_PATH), 3)
             self.assertEqual(integrity(db.DB_PATH), "ok")
 
             conn = sqlite3.connect(db.DB_PATH)
@@ -260,9 +305,49 @@ class MigrationTests(unittest.TestCase):
                 conn.close()
             expected = set(LEGACY_TABLES) | {"panel_target"}
             self.assertEqual(tables, expected)
-            # 已知限制：ledger_category.name 是全局 UNIQUE，收入侧「其他」与支出侧重名，
-            # INSERT OR IGNORE 会静默丢弃 → 实际 9 支出 / 4 收入（架构文档写 5，需产品裁决）。
-            self.assertEqual((expense, income), (9, 4))
+            self.assertEqual((expense, income), (9, 5))  # 收支各一个「其他」，共 14 条
+
+    def test_v2_upgrade_fixes_category_unique(self):
+        with Sandbox():
+            make_v2_db(db.DB_PATH)
+            self.assertEqual(user_version(db.DB_PATH), 2)
+            before_ids = {r[1]: r[0] for r in category_rows(db.DB_PATH) if r[3] == 0}
+            self.assertEqual(len(category_rows(db.DB_PATH)), 14)  # 13 默认 + 1 自定义
+
+            db.init_db()
+
+            self.assertEqual(user_version(db.DB_PATH), 3)
+            self.assertEqual(integrity(db.DB_PATH), "ok")
+            rows = category_rows(db.DB_PATH)
+            defaults = [r for r in rows if r[3] == 1]
+            self.assertEqual(len(defaults), 14)
+            self.assertEqual(len([r for r in rows if r[2] == "expense" and r[3] == 1]), 9)
+            self.assertEqual(len([r for r in rows if r[2] == "income" and r[3] == 1]), 5)
+            self.assertEqual(
+                sorted((r[1], r[2]) for r in rows if r[1] == "其他"),
+                [("其他", "expense"), ("其他", "income")])
+            # 自定义分类保留且 id 不变
+            for name, old_id in before_ids.items():
+                self.assertEqual([r[0] for r in rows if r[1] == name], [old_id])
+
+            # 新约束允许同名不同类型，仍拒绝完全重复
+            conn = sqlite3.connect(db.DB_PATH)
+            try:
+                conn.execute(
+                    "INSERT INTO ledger_category(name, type, is_default) VALUES ('兼职', 'expense', 0)")
+                conn.commit()
+                with self.assertRaises(sqlite3.IntegrityError):
+                    conn.execute(
+                        "INSERT INTO ledger_category(name, type, is_default) VALUES ('兼职', 'expense', 0)")
+            finally:
+                conn.close()
+
+            # 重复升级仍幂等
+            signature = schema_signature(db.DB_PATH)
+            for _ in range(3):
+                db.init_db()
+            self.assertEqual(schema_signature(db.DB_PATH), signature)
+            self.assertEqual(sum(1 for r in category_rows(db.DB_PATH) if r[3] == 1), 14)
 
 
 class ConnectionTests(unittest.TestCase):
@@ -318,11 +403,12 @@ class BackupTests(unittest.TestCase):
                 zf.extract("moneybook.db", box.path("check"))
             extracted = box.path("check", "moneybook.db")
             self.assertEqual(integrity(extracted), "ok")
-            self.assertEqual(user_version(extracted), 2)
+            self.assertEqual(user_version(extracted), 3)
             conn = sqlite3.connect(extracted)
             try:
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM ledger").fetchone()[0], 2)
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM secret").fetchone()[0], 1)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM ledger_category").fetchone()[0], 14)
             finally:
                 conn.close()
 
@@ -337,7 +423,11 @@ class BackupTests(unittest.TestCase):
 
             self.assertEqual(len(db.list_ledger()), 2)
             self.assertEqual(len(db.list_secrets()), 1)
-            self.assertEqual(user_version(db.DB_PATH), 2)
+            self.assertEqual(user_version(db.DB_PATH), 3)
+            self.assertEqual(len(category_rows(db.DB_PATH)), 14)
+            self.assertEqual(
+                sorted(r[2] for r in category_rows(db.DB_PATH) if r[1] == "其他"),
+                ["expense", "income"])
             with open(os.path.join(db.ATTACHMENTS_DIR, "2026", "receipt.txt"), encoding="utf-8") as f:
                 self.assertEqual(f.read(), "凭证内容")
             with open(os.path.join(db.ATTACHMENTS_DIR, "cover.bin"), "rb") as f:
@@ -397,9 +487,10 @@ class BackupTests(unittest.TestCase):
 
             db.restore_from(legacy)
 
-            self.assertEqual(user_version(db.DB_PATH), 2)
+            self.assertEqual(user_version(db.DB_PATH), 3)
             self.assertEqual(len(db.list_ledger()), 3)
             self.assertIn("enc_version", table_columns(db.DB_PATH, "secret"))
+            self.assertEqual(len(category_rows(db.DB_PATH)), 14)
             self.assertEqual(integrity(db.DB_PATH), "ok")
 
 

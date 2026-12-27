@@ -136,7 +136,7 @@ moneybook/
 | `moneybook.db` | 全部业务数据（SQLite，已启用 WAL） |
 | `moneybook.db-wal` / `-shm` | WAL 日志（正常运行时存在，随连接关闭自动清理，**不要手删**） |
 | `moneybook.db.bak` | 还原前对当前库的在线快照（最近一次） |
-| `moneybook.db.migrate-v1.bak` | 从 v1 升到 v2 前的自动快照 |
+| `moneybook.db.migrate-v<旧版本>.bak` | 升级前自动快照（如 `migrate-v1.bak`、`migrate-v2.bak`） |
 | `moneybook_attachments/` | 记账凭证图片（库里只存相对路径） |
 | `moneybook_attachments.bak/` | 还原时旧附件目录的备份 |
 
@@ -151,10 +151,16 @@ moneybook/
 
 ### 7.1 Schema 版本与迁移
 
-数据库版本记录在 `PRAGMA user_version`：v1 = M0 之前的骨架库（未写版本号），v2 = 当前版本。
+数据库版本记录在 `PRAGMA user_version`：v1 = M0 之前的骨架库（未写版本号），v2 = M1 基建，
+v3 = 当前版本（分类唯一约束修正）。
 `db.init_db()` 每次启动依次执行「建表 → 补列（`ensure_columns`）→ 版本迁移（`db_migrations.run`）」；
 升级前自动在线快照到 `moneybook.db.migrate-v<旧版本>.bak`，迁移失败回滚并还原快照，重复启动幂等。
 程序拒绝打开 `user_version` 高于自身的库（防降级）。
+
+v3 迁移（`_migrate_v2_to_v3`）：`ledger_category` 的唯一约束由 `name` 改为 `(name, type)`。
+SQLite 无法直接修改约束，迁移在事务内重建表（复制全部行并保留 id），再补齐 14 条默认分类。
+覆盖路径：新库直接 14 条；v1/v2 旧库升级后补回缺失的默认项（含收入「其他」）达到 14 条；
+自定义分类保留且 id 不变。
 
 ---
 
@@ -163,7 +169,7 @@ moneybook/
 | 表 | 关键字段 |
 | --- | --- |
 | `ledger` | id, date, amount, type, category, account, tags, note, attachment, created_at, updated_at |
-| `ledger_category` | id, name, type（expense/income）, is_default（无排序字段，按 id 排序） |
+| `ledger_category` | id, name, type（expense/income）, is_default；`UNIQUE(name, type)`，收支各有「其他」 |
 | `ledger_budget` | month（主键）、amount |
 | `inventory` | id, name, quantity, unit, location, low_stock, note, created_at |
 | `inventory_log` | 库存变动流水（外键级联删除） |
@@ -180,9 +186,8 @@ v2 新增索引：`idx_ledger_date`、`idx_ledger_month_type`、`idx_inventory_l
 - **支出**：餐饮、交通、购物、文具、娱乐、学习、话费、日用、其他
 - **收入**：生活费、兼职、奖学金、红包、其他
 
-> 已知缺陷：`ledger_category.name` 是全局 `UNIQUE`，收入侧「其他」与支出侧重名，`INSERT OR IGNORE`
-> 会静默丢弃 → 新库实际只有 13 条（支出 9 / 收入 4）。修复需把唯一约束改为 `(name, type)` 并重建表，
-> 属于 schema 变更，待产品确认后在后续迁移版本处理。
+> v3 起 `UNIQUE(name, type)`，收入/支出各保留一个「其他」，默认分类共 14 条（支出 9 / 收入 5）。
+> 旧库升级会自动补回此前被 `UNIQUE(name)` 丢弃的收入「其他」。
 
 ---
 

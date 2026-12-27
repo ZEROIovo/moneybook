@@ -155,9 +155,10 @@ def _create_all(c):
     c.execute("""
     CREATE TABLE IF NOT EXISTS ledger_category (
         id      INTEGER PRIMARY KEY AUTOINCREMENT,
-        name    TEXT NOT NULL UNIQUE,
+        name    TEXT NOT NULL,
         type    TEXT NOT NULL,                  -- 'income' | 'expense'
-        is_default INTEGER DEFAULT 1
+        is_default INTEGER DEFAULT 1,
+        UNIQUE(name, type)                      -- 收入/支出各可有同名分类（如「其他」）
     )
     """)
 
@@ -279,18 +280,11 @@ def init_db():
 
 
 def _seed_defaults(conn):
-    """若还没有分类，写入一批学生常见预设分类。"""
+    """若还没有分类，写入一批学生常见预设分类（14 条，收支各有「其他」）。"""
     cur = conn.execute("SELECT COUNT(*) AS n FROM ledger_category")
     if cur.fetchone()["n"] > 0:
         return
-    preset_expense = ["餐饮", "交通", "购物", "文具", "娱乐", "学习", "话费", "日用", "其他"]
-    preset_income = ["生活费", "兼职", "奖学金", "红包", "其他"]
-    for name in preset_expense:
-        conn.execute("INSERT OR IGNORE INTO ledger_category(name, type, is_default) VALUES (?,?,1)",
-                     (name, "expense"))
-    for name in preset_income:
-        conn.execute("INSERT OR IGNORE INTO ledger_category(name, type, is_default) VALUES (?,?,1)",
-                     (name, "income"))
+    db_migrations.seed_default_categories(conn)
 
 
 # ---------------------------------------------------------------

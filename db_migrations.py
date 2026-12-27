@@ -16,8 +16,14 @@ db_migrations.py — SQLite schema 版本迁移（ADR-003）
 import os
 import sqlite3
 
-# 当前程序支持的 schema 版本（v1 = M0 之前的骨架库，v2 = M1）
-SCHEMA_VERSION = 2
+# 当前程序支持的 schema 版本（v1 = M0 之前的骨架库，v2 = M1 基建，v3 = 分类唯一约束修正）
+SCHEMA_VERSION = 3
+
+# 学生向默认分类（收入/支出各有「其他」，共 14 条）
+DEFAULT_EXPENSE = ("餐饮", "交通", "购物", "文具", "娱乐", "学习", "话费", "日用", "其他")
+DEFAULT_INCOME = ("生活费", "兼职", "奖学金", "红包", "其他")
+DEFAULT_CATEGORIES = (tuple((n, "expense") for n in DEFAULT_EXPENSE)
+                      + tuple((n, "income") for n in DEFAULT_INCOME))
 
 # 可由 ADD COLUMN 表达的新增列：表, 列, 类型/默认值
 COLUMN_UPGRADES = (
@@ -83,9 +89,46 @@ def _migrate_v1_to_v2(conn):
     """)
 
 
+def seed_default_categories(conn):
+    """补齐缺失的默认分类（按 (name, type) 判重，可重复执行）。"""
+    for name, type_ in DEFAULT_CATEGORIES:
+        conn.execute(
+            "INSERT OR IGNORE INTO ledger_category(name, type, is_default) VALUES (?,?,1)",
+            (name, type_),
+        )
+
+
+def _migrate_v2_to_v3(conn):
+    """v2 → v3：ledger_category 唯一约束由 name 改为 (name, type)，并补齐 14 条默认分类。
+
+    原约束导致收入「其他」与支出「其他」重名、被 INSERT OR IGNORE 静默丢弃。
+    SQLite 不能直接改 UNIQUE，只能重建表；在迁移事务内复制全部行（保留 id），
+    DROP 旧表后改名，再补默认分类。
+    """
+    conn.execute("DROP TABLE IF EXISTS ledger_category_new")
+    conn.execute("""
+    CREATE TABLE ledger_category_new (
+        id      INTEGER PRIMARY KEY AUTOINCREMENT,
+        name    TEXT NOT NULL,
+        type    TEXT NOT NULL,                  -- 'income' | 'expense'
+        is_default INTEGER DEFAULT 1,
+        UNIQUE(name, type)
+    )
+    """)
+    conn.execute(
+        "INSERT INTO ledger_category_new(id, name, type, is_default) "
+        "SELECT id, name, type, is_default FROM ledger_category"
+    )
+    conn.execute("DROP TABLE ledger_category")
+    conn.execute("ALTER TABLE ledger_category_new RENAME TO ledger_category")
+    # 旧库缺的收入「其他」在此补回；其余默认项已存在则忽略
+    seed_default_categories(conn)
+
+
 # 有序注册表：每次升级在末尾追加 (版本号, 函数)
 MIGRATIONS = (
     (2, _migrate_v1_to_v2),
+    (3, _migrate_v2_to_v3),
 )
 
 
