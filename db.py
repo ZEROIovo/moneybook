@@ -17,6 +17,7 @@ db.py — MoneyBook 数据库层（SQLite）
 """
 
 import os
+import pathlib
 import sqlite3
 import sys
 import time
@@ -72,29 +73,66 @@ CONNECT_TIMEOUT = 5.0
 BUSY_TIMEOUT_MS = 5000
 WRITE_RETRIES = 3
 
+# 实际生效的日志模式（WAL 不可用时降级为 delete；见 README）
+JOURNAL_MODE = "wal"
+JOURNAL_FALLBACK = False
+
 
 # ---------------------------------------------------------------
 # 连接管理
 # ---------------------------------------------------------------
 
-def _connect():
-    return sqlite3.connect(DB_PATH, timeout=CONNECT_TIMEOUT)
+def _is_network_path(path):
+    """共享/UNC 路径判断（这类路径通常不支持 WAL 的共享内存）。"""
+    p = os.fspath(path)
+    if p.startswith(("\\\\", "//")):
+        return True
+    return os.path.abspath(p).startswith(("\\\\", "//"))
 
 
-def _configure(conn):
-    """统一 PRAGMA：外键、忙等、WAL。"""
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = %d" % BUSY_TIMEOUT_MS)
-    # WAL 持久化在文件里，每连接执行一次即可；与在线备份 API 配套（ADR-009）
-    conn.execute("PRAGMA journal_mode = WAL")
-    return conn
+def _apply_pragmas(c):
+    """统一 PRAGMA：外键、忙等、WAL；设置后读回实际模式。"""
+    global JOURNAL_MODE, JOURNAL_FALLBACK
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA foreign_keys = ON")
+    c.execute("PRAGMA busy_timeout = %d" % BUSY_TIMEOUT_MS)
+    mode = c.execute("PRAGMA journal_mode = WAL").fetchone()[0].lower()
+    if mode != "wal":
+        if _is_network_path(DB_PATH):
+            raise RuntimeError(
+                "MoneyBook 不支持在共享/网络路径（%s）上运行：WAL 需要本地磁盘，"
+                "请把数据目录移到本机磁盘（可用 MONEYBOOK_DATA_DIR 指定）" % DB_PATH)
+        mode = c.execute("PRAGMA journal_mode = DELETE").fetchone()[0].lower()
+        if mode not in ("delete", "truncate", "persist"):
+            raise RuntimeError("无法启用数据库日志模式（当前为 %s）" % mode)
+        JOURNAL_MODE = mode
+        JOURNAL_FALLBACK = True
+    return c
+
+
+def _open_configured(isolation_level=""):
+    c = sqlite3.connect(DB_PATH, timeout=CONNECT_TIMEOUT,
+                        isolation_level=isolation_level)
+    try:
+        _apply_pragmas(c)
+    except BaseException:
+        c.close()
+        raise
+    return c
+
+
+def _safe_rollback(c):
+    try:
+        if c.in_transaction:
+            c.rollback()
+    except sqlite3.OperationalError:
+        pass
 
 
 @contextmanager
 def conn():
     """只读连接上下文：异常路径也保证 close()。"""
-    c = _configure(_connect())
+    c = _open_configured()
     try:
         yield c
     finally:
@@ -104,7 +142,7 @@ def conn():
 @contextmanager
 def transaction():
     """写事务上下文：BEGIN IMMEDIATE + 忙等 + 重试；异常回滚，正常提交。"""
-    c = _configure(_connect())
+    c = _open_configured()
     try:
         for attempt in range(WRITE_RETRIES):
             try:
@@ -117,7 +155,7 @@ def transaction():
         try:
             yield c
         except BaseException:
-            c.rollback()
+            _safe_rollback(c)
             raise
         c.commit()
     finally:
@@ -126,7 +164,32 @@ def transaction():
 
 def get_conn():
     """获取一个已配置的连接（兼容旧调用；调用方负责 close）。"""
-    return _configure(_connect())
+    return _open_configured()
+
+
+def read_user_version_readonly():
+    """只读打开数据库读 user_version；库不存在返回 None。零写入。"""
+    if not os.path.exists(DB_PATH):
+        return None
+    uri = pathlib.Path(DB_PATH).absolute().as_uri() + "?mode=ro"
+    try:
+        c = sqlite3.connect(uri, uri=True, timeout=CONNECT_TIMEOUT)
+        try:
+            return c.execute("PRAGMA user_version").fetchone()[0]
+        finally:
+            c.close()
+    except sqlite3.DatabaseError as exc:
+        # 异常退出后只剩 -wal、缺 -shm 时只读打开可能失败；用 query_only 兜底，
+        # 仍然只读版本号，不写业务数据。
+        try:
+            c = sqlite3.connect(DB_PATH, timeout=CONNECT_TIMEOUT)
+            try:
+                c.execute("PRAGMA query_only = ON")
+                return c.execute("PRAGMA user_version").fetchone()[0]
+            finally:
+                c.close()
+        except sqlite3.DatabaseError:
+            raise RuntimeError("无法以只读方式打开数据库（可能已损坏或被占用）：%s" % exc)
 
 
 # ---------------------------------------------------------------
@@ -249,33 +312,49 @@ def _create_all(c):
 
 
 def _run_migrations():
-    """ensure_columns + 版本迁移（独立连接，显式事务，由 db_migrations 负责回滚）。"""
-    c = sqlite3.connect(DB_PATH, timeout=CONNECT_TIMEOUT, isolation_level=None)
+    """版本迁移（独立连接、显式事务；补列/快照/回滚由 db_migrations 负责）。"""
+    c = _open_configured(isolation_level=None)
     try:
-        c.row_factory = sqlite3.Row
-        c.execute("PRAGMA foreign_keys = ON")
-        c.execute("PRAGMA busy_timeout = %d" % BUSY_TIMEOUT_MS)
-        c.execute("PRAGMA journal_mode = WAL")
-        db_migrations.ensure_columns(c)
         db_migrations.run(c, DATA_DIR)
     finally:
         c.close()
 
 
+def _migrate_db_file(db_path, work_dir):
+    """对指定库文件（还原临时库）执行迁移，用于切换前完成升级。"""
+    c = sqlite3.connect(db_path, timeout=CONNECT_TIMEOUT, isolation_level=None)
+    try:
+        _apply_pragmas(c)
+        db_migrations.run(c, work_dir)
+    finally:
+        c.close()
+    backup_service.assert_no_wal(db_path)
+
+
 def init_db():
     """建库建表 + 迁移 —— 程序启动时调用一次即可（幂等）。"""
+    # 0) 上次还原若中断，先回滚到 .bak（仅标记存在时才写）
+    backup_service.recover_pending_restore(DB_PATH, ATTACHMENTS_DIR)
+
+    # 1) 版本前置检查：只读连接，高于程序支持版本立即失败，零写入
+    version = read_user_version_readonly()
+    if version is not None and version > db_migrations.SCHEMA_VERSION:
+        raise db_migrations.SchemaVersionError(
+            "数据库版本 %d 高于程序支持的 %d，请升级 MoneyBook 后再打开"
+            % (version, db_migrations.SCHEMA_VERSION))
+
     os.makedirs(DATA_DIR, exist_ok=True)
     os.makedirs(ATTACHMENTS_DIR, exist_ok=True)
 
-    # 1) 建表：新库补齐全部表，老库缺表也能补上
+    # 2) 建表：新库补齐全部表，老库缺表也能补上
     with conn() as c:
         _create_all(c)
 
-    # 2) 预设分类（仅空表时写入）
+    # 3) 预设分类（仅空表时写入）
     with transaction() as c:
         _seed_defaults(c)
 
-    # 3) 补列 + 版本迁移（升级前自动快照，失败回滚）
+    # 4) 补列 + 版本迁移（快照之后在事务内完成，失败回滚）
     _run_migrations()
 
 
@@ -582,24 +661,27 @@ def delete_secret(id_):
 # 整库 + 附件备份 / 还原（ADR-009）
 # ---------------------------------------------------------------
 
-def backup_to(dest_path):
+def backup_to(dest_path=None):
     """把数据库（在线一致快照）与 moneybook_attachments/ 打包为 zip。
 
-    dest_path 为 zip 输出路径（扩展名不强制）；返回该路径。
+    dest_path 缺省时写到数据目录 moneybook-backup-YYYYMMDD-HHMM.zip；返回该路径。
     """
+    if dest_path is None:
+        dest_path = os.path.join(DATA_DIR, backup_service.format_backup_name())
     return backup_service.create_backup(
         dest_path, DB_PATH, ATTACHMENTS_DIR, db_migrations.SCHEMA_VERSION
     )
 
 
 def restore_from(src_path):
-    """从 zip 备份（或旧版裸 .db）还原数据库与附件。
+    """从 zip 备份（或旧版裸 .db）原子还原数据库与附件。
 
-    还原前自动把当前库在线快照为 moneybook.db.bak；还原后执行一次
-    init_db()，若备份来自旧版本会顺带迁移到当前 schema。返回 DB_PATH。
+    包内库/附件先解到临时位置，迁移完成后再一次 rename 切换；旧库/旧附件
+    保留为 .bak。还原后执行一次 init_db()（通常已是最新版本）。返回 DB_PATH。
     """
     backup_service.restore_backup(
-        src_path, DB_PATH, ATTACHMENTS_DIR, db_migrations.SCHEMA_VERSION
+        src_path, DB_PATH, ATTACHMENTS_DIR, db_migrations.SCHEMA_VERSION,
+        migrate=_migrate_db_file,
     )
     init_db()
     return DB_PATH

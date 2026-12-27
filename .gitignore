@@ -9,6 +9,12 @@
 moneybook_attachments/
 moneybook_attachments.bak/
 attachments/
+# 备份 / 还原临时文件
+moneybook-backup-*.zip
+*.restore.tmp
+moneybook_attachments.restore.tmp/
+.restore-in-progress
+.restore-in-progress.tmp
 
 # —— Python ——
 __pycache__/

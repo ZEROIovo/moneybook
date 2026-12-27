@@ -22,6 +22,6 @@ def export_ledger_csv(dest_path):
     return dest_path
 
 
-def backup_db(dest_path):
-    """整库备份。返回 dest_path。"""
+def backup_db(dest_path=None):
+    """整库 + 附件打包备份；dest_path 缺省时用数据目录默认名。返回 zip 路径。"""
     return db.backup_to(dest_path)

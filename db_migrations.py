@@ -136,6 +136,10 @@ MIGRATIONS = (
 # 工具
 # ---------------------------------------------------------------
 
+class SchemaVersionError(RuntimeError):
+    """数据库版本高于程序支持版本（拒绝降级/零写入）。"""
+
+
 def current_version(conn):
     """读当前版本；从未写过版本号（user_version=0）但有业务表 → 视为 v1。"""
     version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -144,15 +148,33 @@ def current_version(conn):
     return version
 
 
+def _db_file(conn):
+    for row in conn.execute("PRAGMA database_list"):
+        if row[1] == "main":
+            return row[2]
+    return None
+
+
+def _assert_no_wal(path):
+    wal = path + "-wal"
+    if path and os.path.exists(wal) and os.path.getsize(wal) > 0:
+        raise RuntimeError("快照仍存在未合并的 WAL：%s" % wal)
+
+
 def _snapshot(conn, data_dir, version):
-    """升级前在线快照（SQLite backup API，包含 WAL 中已提交内容）。"""
+    """升级前在线快照：先 checkpoint(TRUNCATE)，快照不得残留 -wal。"""
     os.makedirs(data_dir, exist_ok=True)
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     path = os.path.join(data_dir, "moneybook.db.migrate-v%d.bak" % version)
+    for suffix in ("", "-wal", "-shm"):
+        if os.path.exists(path + suffix):
+            os.remove(path + suffix)
     dst = sqlite3.connect(path)
     try:
         conn.backup(dst)
     finally:
         dst.close()
+    _assert_no_wal(path)
     return path
 
 
@@ -165,29 +187,59 @@ def _restore_snapshot(conn, path):
         src.close()
 
 
-def run(conn, data_dir):
-    """执行迁移。conn 必须是 isolation_level=None（显式事务）。返回最终版本。"""
-    version = current_version(conn)
+def _safe_rollback(conn):
+    try:
+        if conn.in_transaction:
+            conn.rollback()
+    except sqlite3.OperationalError:
+        pass
+
+
+def _assert_supported(version):
     if version > SCHEMA_VERSION:
-        raise RuntimeError(
+        raise SchemaVersionError(
             "数据库版本 %d 高于程序支持的 %d，请升级 MoneyBook 后再打开"
             % (version, SCHEMA_VERSION)
         )
+
+
+def run(conn, data_dir):
+    """执行迁移。conn 必须是 isolation_level=None（显式事务）。返回最终版本。
+
+    顺序：预检版本（零写入）→ 快照 → BEGIN IMMEDIATE → 重读版本 →
+    事务内 ensure_columns + 版本脚本 → 提交。失败回滚并还原快照，
+    原始异常优先抛出。
+    """
+    version = current_version(conn)
+    _assert_supported(version)
     if version == SCHEMA_VERSION:
         return version
 
     snapshot = _snapshot(conn, data_dir, version)
-    for target, migrate in MIGRATIONS:
-        if version >= target:
-            continue
+    failed = True
+    try:
         conn.execute("BEGIN IMMEDIATE")
-        try:
+        version = current_version(conn)          # 加锁后重读，避免并发升级
+        _assert_supported(version)
+        if version == SCHEMA_VERSION:
+            conn.execute("COMMIT")
+            failed = False
+            return version
+
+        ensure_columns(conn)
+        for target, migrate in MIGRATIONS:
+            if version >= target:
+                continue
             migrate(conn)
             conn.execute("PRAGMA user_version = %d" % int(target))
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            _restore_snapshot(conn, snapshot)
-            raise
-        version = target
-    return version
+            version = target
+        conn.execute("COMMIT")
+        failed = False
+        return version
+    finally:
+        if failed:
+            _safe_rollback(conn)
+            try:
+                _restore_snapshot(conn, snapshot)
+            except Exception:
+                pass  # 保留原始异常；快照文件仍在数据目录，可人工恢复

@@ -11,11 +11,16 @@ tests/test_m1_data_layer.py — M1 数据层验收用例（stdlib unittest，无
   - 旧版裸 .db 备份还原后自动迁移
 """
 
+import hashlib
+import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import unittest.mock
 import zipfile
@@ -26,6 +31,7 @@ if ROOT not in sys.path:
 
 import db  # noqa: E402
 import db_migrations  # noqa: E402
+from services import backup as backup_service  # noqa: E402
 
 # 旧 v1.1 骨架库的建表语句（与 M0 前 db.py 一致：无 updated_at / enc_version）
 LEGACY_SCHEMA = """
@@ -417,7 +423,10 @@ class BackupTests(unittest.TestCase):
                 db.delete_ledger(row["id"])
             for row in db.list_secrets():
                 db.delete_secret(row["id"])
-            shutil.rmtree(db.ATTACHMENTS_DIR)
+            # 清空但保留附件目录，便于验证旧目录会保留为 .bak
+            for name in os.listdir(db.ATTACHMENTS_DIR):
+                path = os.path.join(db.ATTACHMENTS_DIR, name)
+                shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
 
             db.restore_from(zip_path)
 
@@ -433,6 +442,10 @@ class BackupTests(unittest.TestCase):
             with open(os.path.join(db.ATTACHMENTS_DIR, "cover.bin"), "rb") as f:
                 self.assertEqual(f.read(), b"\x00\x01")
             self.assertTrue(os.path.exists(db.DB_PATH + ".bak"))
+            self.assertTrue(os.path.exists(db.ATTACHMENTS_DIR + ".bak"))
+            self.assertFalse(os.path.exists(backup_service.marker_path(db.DB_PATH)))
+            self.assertFalse(os.path.exists(db.DB_PATH + backup_service.DB_TMP_SUFFIX))
+            self.assertFalse(os.path.exists(db.ATTACHMENTS_DIR + backup_service.DB_TMP_SUFFIX))
 
     def test_backup_captures_uncheckpointed_wal(self):
         with Sandbox() as box:
@@ -448,6 +461,9 @@ class BackupTests(unittest.TestCase):
 
                 zip_path = box.path("wal-backup.zip")
                 db.backup_to(zip_path)  # 连接未关闭，数据仍在 -wal
+                wal = db.DB_PATH + "-wal"
+                self.assertFalse(os.path.exists(wal) and os.path.getsize(wal) > 0,
+                                 "备份前必须 checkpoint(TRUNCATE)，zip 不夹带 -wal")
             finally:
                 raw.close()
 
@@ -491,6 +507,310 @@ class BackupTests(unittest.TestCase):
             self.assertEqual(len(db.list_ledger()), 3)
             self.assertIn("enc_version", table_columns(db.DB_PATH, "secret"))
             self.assertEqual(len(category_rows(db.DB_PATH)), 14)
+            self.assertEqual(integrity(db.DB_PATH), "ok")
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def dump_rows(path, sql):
+    conn = sqlite3.connect(path)
+    try:
+        return [tuple(r) for r in conn.execute(sql)]
+    finally:
+        conn.close()
+
+
+def build_zip(path, db_bytes=None, db_source=None, extra=None):
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        if db_source:
+            zf.write(db_source, "moneybook.db")
+        elif db_bytes is not None:
+            zf.writestr("moneybook.db", db_bytes)
+        for name, data in (extra or {}).items():
+            zf.writestr(name, data)
+    return path
+
+
+class RobustnessTests(unittest.TestCase):
+
+    def test_v3_failure_midway_keeps_v2(self):
+        with Sandbox() as box:
+            make_v2_db(db.DB_PATH)
+            before_categories = category_rows(db.DB_PATH)
+            with unittest.mock.patch.object(
+                    db_migrations, "seed_default_categories",
+                    side_effect=RuntimeError("inject v3 failure")):
+                with self.assertRaises(RuntimeError):
+                    db.init_db()
+
+            self.assertEqual(user_version(db.DB_PATH), 2)
+            self.assertEqual(integrity(db.DB_PATH), "ok")
+            self.assertEqual(category_rows(db.DB_PATH), before_categories)
+            # 旧约束仍在：同名不同类型不允许
+            conn = sqlite3.connect(db.DB_PATH)
+            try:
+                with self.assertRaises(sqlite3.IntegrityError):
+                    conn.execute("INSERT INTO ledger_category(name, type, is_default) "
+                                 "VALUES ('兼职', 'expense', 0)")
+            finally:
+                conn.close()
+            snapshot = box.path("moneybook.db.migrate-v2.bak")
+            self.assertTrue(os.path.exists(snapshot))
+            self.assertEqual(integrity(snapshot), "ok")
+            self.assertFalse(os.path.exists(snapshot + "-wal"))
+
+            db.init_db()
+            self.assertEqual(user_version(db.DB_PATH), 3)
+            self.assertEqual(len(category_rows(db.DB_PATH)), 15)  # 14 默认 + 1 自定义
+
+    def test_higher_version_is_rejected_without_writes(self):
+        with Sandbox():
+            make_legacy_db(db.DB_PATH)
+            conn = sqlite3.connect(db.DB_PATH)
+            conn.execute("PRAGMA user_version = 99")
+            conn.commit()
+            conn.close()
+            before = file_sha256(db.DB_PATH)
+
+            with self.assertRaises(db_migrations.SchemaVersionError):
+                db.init_db()
+
+            self.assertEqual(file_sha256(db.DB_PATH), before)
+            self.assertFalse(os.path.exists(db.ATTACHMENTS_DIR))
+            self.assertFalse(os.path.exists(backup_service.marker_path(db.DB_PATH)))
+            self.assertFalse([n for n in os.listdir(db.DATA_DIR) if n.endswith(".bak")])
+
+    def test_migration_preserves_rows_blobs_and_category_ids(self):
+        with Sandbox():
+            make_v2_db(db.DB_PATH)
+            before = {
+                "ledger": dump_rows(db.DB_PATH, "SELECT * FROM ledger ORDER BY id"),
+                "secret": dump_rows(db.DB_PATH, "SELECT * FROM secret ORDER BY id"),
+                "bookmark": dump_rows(db.DB_PATH, "SELECT * FROM bookmark ORDER BY id"),
+                "inventory": dump_rows(db.DB_PATH, "SELECT * FROM inventory ORDER BY id"),
+                "inventory_log": dump_rows(db.DB_PATH, "SELECT * FROM inventory_log ORDER BY id"),
+                "loan": dump_rows(db.DB_PATH, "SELECT * FROM loan ORDER BY id"),
+            }
+            before_categories = category_rows(db.DB_PATH)
+
+            db.init_db()
+
+            for table, rows in before.items():
+                self.assertEqual(
+                    dump_rows(db.DB_PATH, "SELECT * FROM %s ORDER BY id" % table), rows,
+                    "%s 行内容/BLOB 不应变化" % table)
+            after_categories = category_rows(db.DB_PATH)
+            after_by_id = {r[0]: r for r in after_categories}
+            for row in before_categories:
+                self.assertEqual(after_by_id.get(row[0]), row, "分类 id 必须保持不变")
+
+    def test_new_database_indexes_and_updated_at(self):
+        with Sandbox():
+            db.init_db()
+            conn = sqlite3.connect(db.DB_PATH)
+            try:
+                indexes = {r[0] for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index'")}
+            finally:
+                conn.close()
+            for idx in ("idx_ledger_date", "idx_ledger_month_type", "idx_inventory_log_item",
+                        "idx_loan_item", "idx_secret_title"):
+                self.assertIn(idx, indexes)
+            db.add_ledger("2026-07-01", 1.0, "expense", "餐饮")
+            self.assertTrue(db.list_ledger()[0]["updated_at"])
+
+    def test_data_dir_env_override(self):
+        target = tempfile.mkdtemp(prefix="mb-env-")
+        try:
+            env = os.environ.copy()
+            env["MONEYBOOK_DATA_DIR"] = target
+            proc = subprocess.run(
+                [sys.executable, "-c", "import db; print(db.DATA_DIR)"],
+                cwd=ROOT, env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(os.path.realpath(proc.stdout.strip()), os.path.realpath(target))
+        finally:
+            shutil.rmtree(target, ignore_errors=True)
+
+    def test_network_path_detection(self):
+        self.assertTrue(db._is_network_path(r"\\server\share\moneybook.db"))
+        self.assertTrue(db._is_network_path("//server/share/moneybook.db"))
+        self.assertFalse(db._is_network_path(os.path.join(tempfile.gettempdir(), "x.db")))
+
+    def test_write_waits_for_lock(self):
+        with Sandbox():
+            db.init_db()
+            blocker = sqlite3.connect(db.DB_PATH, isolation_level=None)
+            try:
+                blocker.execute("PRAGMA journal_mode = WAL")
+                blocker.execute("BEGIN IMMEDIATE")
+                errors = []
+
+                def writer():
+                    try:
+                        db.set_setting("contended", "1")
+                    except Exception as exc:  # noqa: BLE001 - 测试需要捕获
+                        errors.append(exc)
+
+                thread = threading.Thread(target=writer)
+                thread.start()
+                time.sleep(0.3)
+                blocker.execute("ROLLBACK")
+            finally:
+                blocker.close()
+            thread.join(10)
+            self.assertFalse(errors)
+            self.assertEqual(db.get_setting("contended"), "1")
+
+    def test_write_retries_after_lock_timeout(self):
+        with Sandbox():
+            db.init_db()
+            old_busy, old_retries = db.BUSY_TIMEOUT_MS, db.WRITE_RETRIES
+            db.BUSY_TIMEOUT_MS, db.WRITE_RETRIES = 100, 3
+            blocker = sqlite3.connect(db.DB_PATH, isolation_level=None)
+            try:
+                blocker.execute("PRAGMA journal_mode = WAL")
+                blocker.execute("BEGIN IMMEDIATE")
+                errors = []
+
+                def writer():
+                    try:
+                        db.set_setting("retried", "1")
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(exc)
+
+                thread = threading.Thread(target=writer)
+                thread.start()
+                time.sleep(0.25)       # 让第一次 BEGIN 超时并进入重试
+                blocker.execute("ROLLBACK")
+            finally:
+                blocker.close()
+                db.BUSY_TIMEOUT_MS, db.WRITE_RETRIES = old_busy, old_retries
+            thread.join(10)
+            self.assertFalse(errors)
+            self.assertEqual(db.get_setting("retried"), "1")
+
+    def test_default_backup_name(self):
+        with Sandbox():
+            db.init_db()
+            path = db.backup_to()
+            self.assertEqual(os.path.dirname(path), db.DATA_DIR)
+            self.assertRegex(os.path.basename(path),
+                             r"^moneybook-backup-\d{8}-\d{4}\.zip$")
+            self.assertTrue(zipfile.is_zipfile(path))
+            with zipfile.ZipFile(path) as zf:
+                manifest = json.loads(zf.read("manifest.json"))
+            self.assertEqual(manifest["app_id"], backup_service.APP_ID)
+            self.assertEqual(manifest["schema_version"], 3)
+
+
+class RestoreSafetyTests(unittest.TestCase):
+
+    def _assert_live_untouched(self, before_hash):
+        self.assertEqual(file_sha256(db.DB_PATH), before_hash)
+        self.assertFalse(os.path.exists(backup_service.marker_path(db.DB_PATH)))
+
+    def test_reject_corrupt_database(self):
+        with Sandbox() as box:
+            db.init_db()
+            db.add_ledger("2026-01-01", 1.0, "expense", "餐饮")
+            before = file_sha256(db.DB_PATH)
+            bad = build_zip(box.path("bad.zip"), db_bytes=b"this is not sqlite")
+            with self.assertRaises(backup_service.RestoreError):
+                db.restore_from(bad)
+            self._assert_live_untouched(before)
+
+    def test_reject_high_version(self):
+        with Sandbox() as box:
+            db.init_db()
+            before = file_sha256(db.DB_PATH)
+            legacy = box.path("future.db")
+            make_legacy_db(legacy)
+            conn = sqlite3.connect(legacy)
+            conn.execute("PRAGMA user_version = 99")
+            conn.commit()
+            conn.close()
+            bad = build_zip(box.path("future.zip"), db_source=legacy)
+            with self.assertRaises(backup_service.RestoreError):
+                db.restore_from(bad)
+            self._assert_live_untouched(before)
+
+    def test_reject_missing_database_member(self):
+        with Sandbox() as box:
+            db.init_db()
+            before = file_sha256(db.DB_PATH)
+            bad = build_zip(box.path("nodbe.zip"),
+                            extra={"moneybook_attachments/x.txt": "x"})
+            with self.assertRaises(backup_service.RestoreError):
+                db.restore_from(bad)
+            self._assert_live_untouched(before)
+
+    def test_reject_path_traversal(self):
+        with Sandbox() as box:
+            db.init_db()
+            before = file_sha256(db.DB_PATH)
+            evil = os.path.join(os.path.dirname(box.dir), "evil.txt")
+            bad = build_zip(
+                box.path("evil.zip"), db_source=db.DB_PATH,
+                extra={"moneybook_attachments/../../evil.txt": "owned"})
+            with self.assertRaises(backup_service.RestoreError):
+                db.restore_from(bad)
+            self._assert_live_untouched(before)
+            self.assertFalse(os.path.exists(evil))
+
+    def test_attachment_switch_failure_rolls_back(self):
+        with Sandbox() as box:
+            db.init_db()
+            db.add_ledger("2026-01-01", 1.0, "expense", "餐饮", note="旧数据")
+            os.makedirs(db.ATTACHMENTS_DIR, exist_ok=True)
+            old_file = os.path.join(db.ATTACHMENTS_DIR, "old.txt")
+            with open(old_file, "w", encoding="utf-8") as f:
+                f.write("old")
+
+            # 造一个含“新数据/新附件”的备份
+            db.add_ledger("2026-01-02", 2.0, "expense", "餐饮", note="新数据")
+            new_file = os.path.join(db.ATTACHMENTS_DIR, "new.txt")
+            with open(new_file, "w", encoding="utf-8") as f:
+                f.write("new")
+            new_zip = box.path("new.zip")
+            db.backup_to(new_zip)
+
+            # 回到旧状态
+            for row in db.list_ledger():
+                db.delete_ledger(row["id"])
+            db.add_ledger("2026-01-01", 1.0, "expense", "餐饮", note="旧数据")
+            os.remove(new_file)
+
+            real_replace = os.replace
+            target = os.path.abspath(db.ATTACHMENTS_DIR)
+
+            def flaky_replace(src, dst):
+                if os.path.abspath(dst) == target:
+                    raise OSError("inject attachment switch failure")
+                return real_replace(src, dst)
+
+            with unittest.mock.patch("services.backup.os.replace",
+                                     side_effect=flaky_replace):
+                with self.assertRaises(OSError):
+                    db.restore_from(new_zip)
+
+            # 注入故障仍在时回滚可能失败，标记留给 init_db() 兜底
+            db.init_db()
+
+            notes = [r["note"] for r in db.list_ledger()]
+            self.assertIn("旧数据", notes)
+            self.assertNotIn("新数据", notes)
+            self.assertTrue(os.path.exists(old_file))
+            self.assertFalse(os.path.exists(os.path.join(db.ATTACHMENTS_DIR, "new.txt")))
+            self.assertFalse(os.path.exists(backup_service.marker_path(db.DB_PATH)))
+            self.assertFalse(os.path.exists(db.DB_PATH + backup_service.DB_TMP_SUFFIX))
+            self.assertFalse(os.path.exists(db.ATTACHMENTS_DIR + backup_service.DB_TMP_SUFFIX))
             self.assertEqual(integrity(db.DB_PATH), "ok")
 
 
