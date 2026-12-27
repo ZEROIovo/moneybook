@@ -1,0 +1,36 @@
+# MoneyBook 静态站 —— Caddy 配置示例
+# 适用：VPS 207.148.99.196（80 端口已有 Caddy）
+# 用法：把下面的站点块追加到现有 /etc/caddy/Caddyfile 末尾；
+#       若已有全局选项块（文件顶部的大括号块），不要重复添加。
+# 说明：域名解析到本机后，Caddy 会自动申请并续期 HTTPS 证书；
+#       直接访问 https://207.148.99.196 报证书错误是预期行为。
+
+ilovemaomao.xyz {
+	root * /var/www/moneybook
+	encode zstd gzip
+
+	# 静态文件不存在时返回 404，并交给下面的自定义错误页
+	try_files {path} {path}/ =404
+	file_server
+	error_page 404 /404.html
+
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		X-Frame-Options DENY
+		Permissions-Policy "geolocation=(), microphone=(), camera=()"
+		-Server
+	}
+
+	# 静态资源长缓存；页面本身不缓存，便于更新版本号
+	@assets path /assets/*
+	header @assets Cache-Control "public, max-age=604800, immutable"
+
+	@html path / /index.html /404.html
+	header @html Cache-Control "no-cache"
+}
+
+# www 统一跳到主域（DNS 上 www 用 CNAME 指向 ilovemaomao.xyz 即可）
+www.ilovemaomao.xyz {
+	redir https://ilovemaomao.xyz{uri} permanent
+}
