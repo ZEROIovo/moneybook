@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MoneyBook 架构方案 v1.0</title>
+<title>MoneyBook 架构方案 v1.1</title>
 <style>
 :root{
   --bg:#ffffff; --fg:#1c2128; --muted:#5b6673; --line:#d8dee6; --soft:#f6f8fa;
@@ -112,6 +112,7 @@ hr.soft{border:none;border-top:1px dashed var(--line);margin:26px 0;}
   <a href="#s8">8 · 基线修正项</a>
   <a href="#s9">9 · 分阶段落地</a>
   <a href="#s10">10 · 验收标准</a>
+  <a class="sub" href="#s10-4">10.4 小窗文件接入验收</a>
   <a href="#s11">11 · 附录</a>
 </nav>
 
@@ -119,11 +120,12 @@ hr.soft{border:none;border-top:1px dashed var(--line);margin:26px 0;}
 
 <header class="doc">
   <div class="kicker">MoneyBook · 架构方案 · 内部评审稿</div>
-  <h1>MoneyBook 架构方案 v1.0<br><span style="font-size:19px;font-weight:500;color:var(--muted)">从 2031 行骨架到 Windows 10/11 可发布版本</span></h1>
+  <h1>MoneyBook 架构方案 v1.1<br><span style="font-size:19px;font-weight:500;color:var(--muted)">从 2031 行骨架到 Windows 10/11 可发布版本</span></h1>
   <div class="meta">
     依据：仓库 <code>main</code> 分支提交 <code>720a060</code>（2031 行 Python）· 《需求文档.md》v1.1<br>
     覆盖模块：main.py / db.py / crypto.py / settings.py / filepanel.py / trayapi.py / pages×5 / utils×2<br>
-    撰写日期：2026-12-27 · 状态：待评审 · 读者：全栈工程师、发布负责人
+    撰写日期：2026-12-27 · 状态：待评审 · 读者：全栈工程师、发布负责人<br>
+    <strong>v1.1 修订</strong>：产品确认小窗接收文件为"拖入 + Ctrl+V 粘贴"双通道 → 重写 <a href="#s5-2">5.2</a> 的文件接入设计，新增决策 D11、风险 R7/R8、验收 10.4
   </div>
 </header>
 
@@ -163,7 +165,7 @@ hr.soft{border:none;border-top:1px dashed var(--line);margin:26px 0;}
 <tr><td>WAL</td><td>开启（本地固定盘），备份改用 SQLite 在线备份 API；检测到网络盘/同步盘则降级并提示</td><td>关闭 WAL（改 README）：读写并发差、崩溃恢复弱；保持现状但 README 照旧：文档与实现不一致，属基线缺陷</td></tr>
 <tr><td>Flet 版本</td><td>M0 精确锁定到某一 0.24.x 补丁版本 + 新建 <code>ui/kit.py</code> 收敛全部 Flet 触点；多窗口需求出现时再整体升级</td><td>①立即升最新：改名面积大（icons/colors/border/app→run），阻塞功能开发；②不锁版本：构建不可复现</td></tr>
 <tr><td>悬浮小窗</td><td><code>PanelHost</code> 接口 + 三实现（overlay / 第二 OS 窗口 / 独立进程），M3 先用窗口实现，失败可一键退回 overlay</td><td>①只做 overlay：不满足"置顶常驻"；②只做独立进程：双份内存、双任务栏图标、退出语义复杂</td></tr>
-<tr><td>文件进入小窗</td><td>主路径 = 剪贴板 <code>CF_HDROP</code> 导入 + Flet FilePicker；OS 级拖放作为增强项先做技术验证</td><td>纯 Flet 无 OS 拖放 API；pywin32 注册 <code>IDropTarget</code> 需 STA 线程与消息泵，风险高于收益</td></tr>
+<tr><td>文件进入小窗</td><td>双通道：<strong>拖入</strong>（原生支持优先，否则自建覆盖投放窗）+ <strong>Ctrl+V 粘贴</strong>（读 <code>CF_HDROP</code>）+ FilePicker；三路汇入同一 <code>stage_files</code></td><td>粘贴零障碍；拖入受窗口归属限制（OLE 只能由窗口所属线程注册），故否决 DLL 注入、改用覆盖窗，并保留 <code>panel_drop_mode=paste</code> 降级</td></tr>
 <tr><td>开机自启</td><td>发布态写 <code>HKCU\...\Run</code>（零依赖、无黑框）；开发态默认禁用</td><td>①<code>.url → .bat</code>（现状）：多一层间接、exe 下路径错误、易触发 SmartScreen；②任务计划程序：过重</td></tr>
 <tr><td>金额精度</td><td>迁移为 <code>INTEGER</code> 分存储（<code>amount_cents</code>），保留一版影子列</td><td>保持 <code>REAL</code>：<code>SUM</code> 与预算比较会出现 0.1+0.2 类误差；用 <code>DECIMAL</code>：SQLite 无原生类型</td></tr>
 <tr><td>密码本密钥</td><td>解锁时派生一次，会话内持有 key；列表懒解密；密文格式加版本字节与 AAD</td><td>维持"每条密文独立 salt"：实测每次解密 35.7ms 的 PBKDF2，100 条列表刷新 ≈ 3.6s（见 5.1）</td></tr>
@@ -228,7 +230,7 @@ hr.soft{border:none;border-top:1px dashed var(--line);margin:26px 0;}
 <tr><td>§六</td><td>点击复制，5 秒后自动隐藏</td><td>❌</td><td><code>_copy()</code> 只写剪贴板并改文案（<a href="file:///workspace/moneybook-gl1qher6/pages/secrets.py#L135-L141">secrets.py:135-141</a>），无清理定时器</td></tr>
 <tr><td>§六</td><td>TOTP 两步验证</td><td>❌</td><td>仅 <code>secret.totp</code> 列（<a href="file:///workspace/moneybook-gl1qher6/db.py#L143">db.py:143</a>），无生成/校验，无依赖</td></tr>
 <tr><td>§六</td><td>密码生成器 / 加密导出</td><td>❌</td><td>无实现</td></tr>
-<tr><td>§七</td><td>拖文件进小窗暂存</td><td>❌</td><td>无 <code>on_drop</code>；<code>stage_files()</code>（<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L211-L218">filepanel.py:211-218</a>）无调用方</td></tr>
+<tr><td>§七</td><td>拖文件进小窗暂存</td><td>🟡</td><td>无 <code>on_drop</code>；<code>stage_files()</code>（<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L211-L218">filepanel.py:211-218</a>）无调用方。<strong>产品已确认拖入 + Ctrl+V 双通道都要</strong>，方案见 <a href="#s5-2">5.2</a>，M3 落地</td></tr>
 <tr><td>§七</td><td>批量选中 / 复制移动切换 / 冲突重命名</td><td>✅</td><td><a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L257-L292">filepanel.py:257-292</a>（未经真机验证）</td></tr>
 <tr><td>§七</td><td>目标文件夹快捷按钮</td><td>❌</td><td>仅"选择文件夹…"，无常用目录收藏（无对应表）</td></tr>
 <tr><td>§七</td><td>置顶 / 记住位置 / 吸附屏幕边缘</td><td>❌</td><td><code>_save_pos()</code> 无调用（<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L178-L180">filepanel.py:178-180</a>）、<code>_snap_edge()</code> 无调用（<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L164-L176">filepanel.py:164-176</a>）、无拖动事件</td></tr>
@@ -1204,7 +1206,12 @@ class PanelHost(Protocol):
     def is_visible(self) -&gt; bool: ...
     def get_pos(self) -&gt; tuple[int, int] | None: ...
     def set_pos(self, x: int, y: int) -&gt; None: ...
-    def bind_drop(self, on_files: Callable[[list[str]], None]) -&gt; None: ...
+    # —— 文件接入：两种交互统一成一个 sink ——
+    def capabilities(self) -&gt; dict            # {"drag": bool, "paste": bool}，UI 据此显示/隐藏引导
+    def bind_files(self, on_files: Callable[[list[str], str], None]) -&gt; None
+                                              # 第二参数是来源："drop" | "paste" | "picker"
+    def set_drop_zone(self, rect: tuple[int, int, int, int] | None) -&gt; None
+                                              # 原生投放窗需要跟随的屏幕矩形；None = 停用
     def close(self) -&gt; None: ...</code></pre>
 
 <table>
@@ -1222,23 +1229,97 @@ class PanelHost(Protocol):
   <p>这样做的价值：<strong>形态是一等公民的可配置项</strong>（<code>settings.panel_host = "window" | "overlay"</code>），而不是散落在 291 行代码里的隐式假设。回退成本从"重写"降到"改一个字符串"。</p>
 </div>
 
-<h4>文件如何进入小窗：这是需求与技术的真实冲突</h4>
+<h4>文件如何进入小窗：拖入 + 粘贴，两种交互的可行性完全不同</h4>
 
-<p>需求写"拖文件进小窗 → 暂存"。现状 <code>on_hover</code> 占位（<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L79-L85">filepanel.py:79-85</a>），<code>stage_files()</code> 没有任何调用方——也就是说<strong>暂存区永远是空的</strong>。原因是纯 Flet 不提供"接收资源管理器拖放"的 API（<code>DragTarget</code>/<code>Draggable</code> 是应用内控件之间的拖拽，不是 OS 级 OLE 拖放）。四条可能通路：</p>
+<p>产品已确认<strong>两种交互都要支持</strong>：从资源管理器<strong>拖入</strong>，以及 <strong>Ctrl+C 复制后在小窗内 Ctrl+V 粘贴</strong>。现状是 <code>on_hover</code> 占位（<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L79-L85">filepanel.py:79-85</a>）、<code>stage_files()</code> 无调用方，暂存区永远是空的。要落地这两种交互，必须先认清它们的技术性质差异：</p>
 
 <table>
-<thead><tr><th style="width:16%">通路</th><th style="width:28%">技术做法</th><th style="width:28%">难度/风险</th><th style="width:28%">结论</th></tr></thead>
+<thead><tr><th style="width:16%">交互</th><th style="width:16%">结论</th><th style="width:68%">根本原因（决定了实现路径，不是工程量问题）</th></tr></thead>
 <tbody>
-<tr><td>D1 Flet 原生拖放</td><td><code>DragTarget.on_accept</code></td><td>不支持外部文件，仅应用内</td><td><span class="tag p0">不可行</span></td></tr>
-<tr><td>D2 OLE <code>IDropTarget</code></td><td>pywin32 找到 Flet 窗口 HWND → <code>RegisterDragDrop</code> → 解析 <code>CF_HDROP</code></td><td>需 STA 线程 + 消息泵与 Flutter 事件循环共存；崩溃/卡死风险高；版本升级后 HWND 获取方式可能变</td><td>增强项，先做 spike 不排期</td></tr>
-<tr><td>D3 剪贴板导入</td><td>资源管理器中 Ctrl+C → 小窗按 Ctrl+V 或点"粘贴文件" → 读 <code>CF_HDROP</code>（ctypes 调 <code>OpenClipboard/GetClipboardData</code>）</td><td>低。约 80 行 ctypes，无第三方依赖，稳定</td><td><span class="tag ok">主路径</span>。恰好对应需求 §七"也可用系统快捷键"</td></tr>
-<tr><td>D4 选择文件/文件夹</td><td>Flet <code>FilePicker.pick_files(allow_multiple=True)</code> / <code>get_directory_path()</code></td><td>极低。替代现状的 tkinter（<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L191-L205">filepanel.py:191-205</a>），顺带去掉 tk 依赖与闪窗</td><td><span class="tag ok">兜底 + 必做</span></td></tr>
+<tr><td><strong>Ctrl+V 粘贴</strong></td><td><span class="tag ok">可保证实现</span><br>低风险</td><td>剪贴板里的文件列表是<strong>进程可读的公共数据</strong>（<code>CF_HDROP</code>），用 ctypes 调 <code>OpenClipboard/GetClipboardData/DragQueryFileW</code> 即可取到路径，与窗口归属无关。唯一的"难点"是与文本框内的粘贴行为冲突（见下）。</td></tr>
+<tr><td><strong>拖入</strong></td><td><span class="tag p1">有条件可行</span><br>需一个覆盖层窗口</td><td>Windows 的 OLE 拖放要求 <code>RegisterDragDrop</code> 由<strong>创建该窗口的那个线程</strong>调用，跨线程/跨进程注册无效。而 Flet 桌面端的窗口属于 <strong>Flutter 客户端进程</strong>（Python 侧只承载 <code>fletd</code> 本地服务），因此 <strong>Python 无法给 Flet 窗口本身挂 drop target</strong>。要让"拖入"成立，必须让文件被一个<em>我们自己的、位置上正好盖住小窗投放区</em>的原生窗口接收。</td></tr>
+</tbody>
+</table>
+
+<h5>① 拖入：四条路径</h5>
+
+<table>
+<thead><tr><th style="width:18%">路径</th><th style="width:27%">做法</th><th style="width:30%">代价与风险</th><th style="width:25%">结论</th></tr></thead>
+<tbody>
+<tr><td>E1 · Flet 原生文件拖入</td><td>升级到提供"OS 文件拖入事件"的 Flet 版本，直接把事件接到 <code>stage_files</code></td><td>最干净、零额外窗口；但 0.24.x 无此能力，1.x 是否提供需核对（平台通道已重做，不能凭经验判断）；若为它升级，UI 层要跟迁移</td><td><strong>M3 先花 0.5 天做 spike</strong>：可用则优先，不可用立即转 E2</td></tr>
+<tr><td>E2 · 自建原生投放窗（覆盖层）</td><td>在独立的 STA 线程建一个无边框分层窗口，<code>RegisterDragDrop</code> 注册 <code>IDropTarget</code>，位置实时跟随小窗投放区矩形；收到 <code>CF_HDROP</code> 后把路径列表回调给 Flet，触发 <code>page.update()</code></td><td>可行且可控。代价：多一个窗口句柄要管理——跟随移动/缩放/DPI、层级不遮挡、随小窗隐藏同步隐藏；投放区内的鼠标点击会被该窗口接管（所以投放区不放按钮）；STA 线程与消息泵需独立生命周期，退出要干净</td><td><span class="tag ok">主方案</span>（E1 不可用时的落地形态）</td></tr>
+<tr><td>E3 · 注入 Flutter 进程</td><td><code>SetWindowsHookEx</code> / 远程线程加载 DLL，直接把 drop target 挂到 Flet 窗口本体</td><td>能实现"真正的拖到窗口上"，但杀软必然拦截、随 Flet 升级即失效、崩溃不可控</td><td><span class="tag p0">否决</span>：对面向学生的单机工具是负资产</td></tr>
+<tr><td>E4 · 用 Tk 承载面板</td><td>面板改用 <code>tkinter</code> + <code>tkinterdnd2</code>，原生拖放免费</td><td>与 Flet 的视觉/主题/i18n/打包全部割裂，等于为一个小窗放弃现有 UI 体系</td><td>仅当 E1、E2 都失败时的最后手段</td></tr>
+</tbody>
+</table>
+
+<div class="box warn">
+  <h4>E2 必须向团队讲清的"视觉错觉"边界</h4>
+  <p>用户看到的是<strong>同一个投放框</strong>，但真正的接收者是贴在它上面的一个原生窗口。由此产生三条硬约束：<strong>（1）</strong>投放区内不能再放可点击控件（点击会被覆盖窗吃掉）；<strong>（2）</strong>小窗移动、缩放、DPI 变化时必须同步移动覆盖窗，否则会出现"看得见、拖不进"；<strong>（3）</strong>小窗隐藏/最小化时覆盖窗必须一起隐藏，否则会在桌面上留下一个透明幽灵窗口接走用户的拖放。这三条都要写进验收项，不能只写"拖入可用"。</p>
+</div>
+
+<h5>② 粘贴：三种触发，一个必须处理的冲突</h5>
+
+<table>
+<thead><tr><th style="width:22%">触发方式</th><th style="width:36%">实现</th><th style="width:42%">说明</th></tr></thead>
+<tbody>
+<tr><td>小窗内 Ctrl+V</td><td>页面/面板级 <code>on_keyboard_event</code> 识别 Ctrl+V → 读 <code>CF_HDROP</code> → 入暂存</td><td><strong>主路径</strong>，对应产品确认的第二种交互。要求小窗处于激活状态</td></tr>
+<tr><td>"粘贴文件"按钮</td><td>点击直接读剪贴板</td><td><strong>确定性兜底</strong>：键盘事件受焦点/输入法影响，按钮永远可用，也是排障时的对照</td></tr>
+<tr><td>投放区提示文案</td><td>区内显示"拖入文件，或 Ctrl+C 后来此 Ctrl+V"</td><td>可发现性。用户不知道"能粘贴"就不会用</td></tr>
 </tbody>
 </table>
 
 <div class="box risk">
-  <h4>需要产品侧确认的一句话</h4>
-  <p><strong>"把文件从资源管理器直接拖进小窗"在纯 Flet 技术栈下无法保证实现。</strong>建议以"复制 → 粘贴（或点添加）"为主交互，并在小窗顶部写一句引导"在资源管理器里 Ctrl+C，回到这里 Ctrl+V"。若产品坚持要真拖放，则 D2 必须单独立项做技术验证，且要接受"升级 Flet 后可能失效"的维护成本。<em>这条要写进需求变更记录，而不是留到验收时才发现。</em></p>
+  <h4>Ctrl+V 的真实冲突：文本框里的粘贴不能被劫持</h4>
+  <p>小窗和主窗里都有文本输入（备注、搜索、重命名）。如果全局拦截 Ctrl+V，用户在备注框里粘贴文字会变成"往暂存区塞文件"，这是<strong>明显的错误行为</strong>。但 Flet 不暴露"当前焦点在哪个控件"这一信息，因此采取<strong>白名单策略</strong>：</p>
+  <ul class="tight">
+    <li>只有焦点落在<strong>非文本控件</strong>（投放区、暂存列表空白处、面板根容器）时才拦截 Ctrl+V；</li>
+    <li>无法判定焦点时的默认行为是<strong>不拦截</strong>（宁可让用户点按钮，也不要破坏文本粘贴）；</li>
+    <li>提示条固定写明"Ctrl+V 请在小窗空白处使用"，把限制显式告知，而不是让用户自己猜；</li>
+    <li>剪贴板不是文件（纯文本/图片/空）时给一次性提示"剪贴板里没有文件"，<strong>不静默失败</strong>。</li>
+  </ul>
+</div>
+
+<h5>③ 三条通道汇入同一个入口</h5>
+
+<pre><code># services/panel_service.py —— 三种来源统一收敛，避免三份重复逻辑
+def stage_files(paths: list[str], source: str) -&gt; StageResult:
+    """source ∈ {"drop","paste","picker"}；返回 (accepted, rejected) 供 UI 展示。"""
+    norm = [os.path.normpath(p) for p in paths if p]
+    norm = [p for p in norm if os.path.exists(p)]          # 不存在：计入 rejected 并说明原因
+    norm = _dedup(norm, existing=self.staged)              # 已在暂存区的不重复添加
+    if len(norm) &gt; MAX_STAGE:                              # 例如 500，防止误拖整个目录
+        return StageResult(accepted=[], rejected=[f"超过 {MAX_STAGE} 个文件的上限"])
+    self.staged.extend(norm)
+    self.selected.update(norm)
+    self._refresh_stage()
+    self.ctx.page.update()</code></pre>
+
+<p><strong>目录的处理</strong>：默认把<strong>一个文件夹当作一项</strong>（执行时整体复制/移动），不在拖入阶段递归展开——递归展开会让"拖一个文件夹"瞬间变成几千行列表。需要递归时由设置项 <code>panel_recurse_dirs=1</code> 控制，并在 UI 上标注"含子目录"。</p>
+
+<p><strong>第三条通道（兜底）</strong>：Flet <code>FilePicker.pick_files(allow_multiple=True)</code> / <code>get_directory_path()</code>，同时替换现状的 tkinter 选目录（<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L191-L205">filepanel.py:191-205</a>）。它不依赖任何原生窗口技巧，是"拖入与粘贴都不可用"时仍然能放进文件的最后一条路，也是打包时省掉 tkinter 依赖的前提（见 <a href="#s6-3">6.3</a>）。</p>
+
+<h5>④ 回退与降级</h5>
+
+<table>
+<thead><tr><th style="width:20%"><code>panel_drop_mode</code></th><th style="width:34%">行为</th><th style="width:46%">使用场景</th></tr></thead>
+<tbody>
+<tr><td><code>auto</code>（默认）</td><td>E1 可用则用原生；否则用 E2 覆盖窗；两者都不可用则自动退到 <code>paste</code></td><td>发布默认值，让实现细节对用户不可见</td></tr>
+<tr><td><code>paste</code></td><td>不建覆盖窗，只保留 Ctrl+V + 按钮 + 文件选择</td><td>E2 在真机不稳定（如某显卡/缩放下窗口跟随漂移）时的临时降级；<strong>属于功能降级</strong>，需在 README 标注"拖入暂不可用"并排期修复，不能当终态</td></tr>
+<tr><td><code>native</code></td><td>强制 E2</td><td>排障对照：确认问题出在原生支持还是覆盖窗</td></tr>
+</tbody>
+</table>
+
+<p>小窗为 <code>overlay</code> 形态时，E2 覆盖窗会浮在主窗内部——允许，但需限制在主窗可视区，且主窗最小化时一并隐藏。这也是 <code>overlay</code> 形态下"拖入体验最差"的原因，进一步支撑 5.2 的形态决策（优先第二 OS 窗口）。</p>
+
+<div class="box dec">
+  <div class="lbl">决策 D11</div>
+  <p><strong>文件接入定为"双通道 + 统一 sink"：粘贴为先（可保证）、拖入为并行攻坚（E1 spike → E2 落地），两者共用 <code>stage_files(paths, source)</code>。</strong></p>
+  <ul class="tight">
+    <li><strong>排期</strong>：M3 第一件事是 0.5 天的 E1 spike（核对目标 Flet 版本是否有 OS 文件拖入事件）。有 → 走原生，E2 不写；无 → 写 E2 覆盖窗。</li>
+    <li><strong>不允许的捷径</strong>：DLL 注入 / 全局键盘钩子 / 模拟拖放（E3）。这类做法能骗过演示，但会在真实用户机器上被安全软件拦、在 Flet 升级后静默失效。</li>
+    <li><strong>验收口径</strong>：两种交互各自有独立验收项（见 <a href="#s10">§10.4</a>），<strong>不接受"只做了粘贴就宣称拖入完成"</strong>；若 M3 结束时 E2 未通过真机验证，则 <code>panel_drop_mode</code> 置 <code>paste</code> 并在 README 与发布说明中标注"拖入暂不可用"，同时保留为下一迭代的最高优先级缺陷。</li>
+  </ul>
 </div>
 
 <h4>吸附、位置与 DPI</h4>
@@ -1431,7 +1512,7 @@ pyinstaller --noconfirm --clean ^
   --exclude-module tkinter ^
   main.py</code></pre>
 
-<p>注意最后一行 <code>--exclude-module tkinter</code>：现状 <code>filepanel.py</code> 用 tkinter 选目录（<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L191-L205">filepanel.py:191-205</a>），改用 Flet <code>FilePicker</code>（决策见 5.2 的 D4）之后就可以彻底排除 tkinter，省体积、去掉闪窗、去掉"flet 窗口 + tk 窗口"混用的隐患。</p>
+<p>注意最后一行 <code>--exclude-module tkinter</code>：现状 <code>filepanel.py</code> 用 tkinter 选目录（<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L191-L205">filepanel.py:191-205</a>），改用 Flet <code>FilePicker</code>（见 5.2 ③ 的第三条通道）之后就可以彻底排除 tkinter，省体积、去掉闪窗、去掉"flet 窗口 + tk 窗口"混用的隐患。</p>
 
 <p><strong>打包不能靠"能启动"验收</strong>：开发机上一定有 Python、有 pip 缓存、有 VC 运行库，很多缺失会在开发机上被"碰巧满足"。必须在一台<strong>只装了 Windows、没装 Python</strong> 的虚拟机里跑。</p>
 
@@ -1495,6 +1576,8 @@ pyinstaller --noconfirm --clean ^
 <tr><td><strong>R4</strong> 自动锁定接线</td><td>误锁打断用户操作（复制到一半被清空）；或反过来永不锁定</td><td>只锁"密码本页可见"的会话；定时 tick 而非多个 Timer；锁定时只清密钥不清数据；剪贴板清理前校验内容未变</td><td>设置项 <code>security.auto_lock = 0</code> 即恢复"进页面才要求解锁"的旧行为；<code>auto_lock_sec</code> 可调至"永不"</td></tr>
 <tr><td><strong>R5</strong> 小窗形态切换</td><td>第二窗口在某些显卡/缩放下黑屏；升级 Flet 引发其他页面回归</td><td>PanelHost 抽象；先用最小例子验证；只在 <code>settings.panel_host</code> 里切</td><td><code>panel_host = "overlay"</code> 一键回退（功能降级为应用内浮层，已知限制写文档）</td></tr>
 <tr><td><strong>R6</strong> 数据目录迁移到 %APPDATA%</td><td>迁移失败或迁移后"看起来丢数据"</td><td>复制而非移动；迁移后逐表比对条数；失败则继续使用旧路径并提示</td><td><code>portable.flag</code> 强制旧行为；或设置项 <code>paths.root</code> 指定目录</td></tr>
+<tr><td><strong>R7</strong> 拖入覆盖窗（E2）</td><td>覆盖窗与 Flet 小窗位置漂移 → "看得见拖不进"；覆盖窗在运行期崩溃 → 拖放整条链路失效；小窗隐藏后覆盖窗仍接收拖放 → 幽灵窗口；投放区点击被吃掉 → 用户以为小窗卡了</td><td>覆盖窗位置由"小窗矩形 → 屏幕坐标"的单一函数计算（含 DPI 换算），不做增量累加；小窗每次 show/hide/move 都强制同步一次；STA 线程内任何异常只停用拖入并上报，<strong>不影响主程序</strong>；小窗隐藏时先 detach 再隐藏；投放区内不放置任何按钮</td><td><code>panel_drop_mode = paste</code> 立即降级（保留 Ctrl+V 与按钮，业务目标仍可达）；<code>native</code> 模式用于对照排障；README 标注"拖入暂不可用"</td></tr>
+<tr><td><strong>R8</strong> Ctrl+V 劫持文本粘贴</td><td>用户在备注/搜索/重命名框里粘贴文字 → 被当成"导入文件"，数据流被打断且行为不可预期</td><td>白名单：仅非文本控件持有焦点时拦截；无法判定焦点时<strong>默认不拦截</strong>；提示条写明"请在小窗空白处 Ctrl+V"；剪贴板非文件时只提示不动作</td><td>设置项 <code>panel_paste_hotkey=0</code> 关闭快捷键，仅保留"粘贴文件"按钮</td></tr>
 </tbody>
 </table>
 
@@ -1508,6 +1591,9 @@ pyinstaller --noconfirm --clean ^
 <tr><td><code>security.auto_lock_sec</code></td><td><code>300</code></td><td>闲置阈值；<code>0</code>=永不</td></tr>
 <tr><td><code>security.clipboard_clear</code></td><td><code>1</code></td><td>复制后自动清剪贴板</td></tr>
 <tr><td><code>panel_host</code></td><td><code>window</code></td><td><code>window</code> / <code>overlay</code> / <code>process</code></td></tr>
+<tr><td><code>panel_drop_mode</code></td><td><code>auto</code></td><td><code>auto</code>（原生优先，否则覆盖窗，再否则 paste）/ <code>native</code> / <code>paste</code></td></tr>
+<tr><td><code>panel_paste_hotkey</code></td><td><code>1</code></td><td>小窗内 Ctrl+V 导入文件；置 0 则只保留"粘贴文件"按钮</td></tr>
+<tr><td><code>panel_recurse_dirs</code></td><td><code>0</code></td><td>拖入/粘贴的文件夹是否递归展开为文件列表</td></tr>
 <tr><td><code>paths.root</code></td><td>空（自动）</td><td>手动指定数据根目录，排障用</td></tr>
 <tr><td><code>db.wal</code></td><td><code>1</code></td><td>WAL 开关；检测到同步盘时自动置 0</td></tr>
 <tr><td><code>ui.legacy_page_api</code></td><td><code>0</code></td><td>强制走 <code>build(page)</code> 旧契约（页面迁移期的保险）</td></tr>
@@ -1552,7 +1638,7 @@ pyinstaller --noconfirm --clean ^
 <tr><td><code>utils/export.py</code></td><td>无任何调用；导出列缺 <code>tags/attachment</code></td><td>M2 接三个模块的导出按钮；补齐列；加"导出当前筛选结果"选项</td></tr>
 <tr><td><code>trayapi.py</code></td><td><code>main.py:14</code> import 后无调用；无开关 UI</td><td>M3 重写为 <code>platform_win/autostart.py</code>（决策 D6），设置页加开关 + 状态回显</td></tr>
 <tr><td><code>db.py</code> 中 10 个无调用函数</td><td><code>add_loan / list_loans / mark_returned / list_inventory_log / add_category / delete_category / set_budget / category_breakdown / update_bookmark / update_secret</code></td><td>不是删掉，而是<strong>当作待接线的功能债清单</strong>，M2 逐条接上 UI；接线前在函数 docstring 标注"未接线"</td></tr>
-<tr><td><code>filepanel._snap_edge / _save_pos / stage_files</code></td><td>定义齐全但无调用</td><td>M3 随 PanelHost 重写一起接线（见 5.2）</td></tr>
+<tr><td><code>filepanel._snap_edge / _save_pos / stage_files</code></td><td>定义齐全但无调用</td><td>随 PanelHost 重写接线（见 5.2）；<code>stage_files(paths, source)</code> 升级为拖入/粘贴/选择三通道的<strong>唯一入口</strong>，内部统一去重与上限校验</td></tr>
 <tr><td><code>db.ATTACHMENTS_DIR</code></td><td>只 <code>makedirs</code>，无读写</td><td>M2 由 <code>attachment_service</code> 接管（见 5.3）</td></tr>
 <tr><td><code>secret.totp</code> 列</td><td>建表有列，全链路无实现</td><td>M2 实现 TOTP（依赖 <code>pyotp</code>）</td></tr>
 <tr><td><code>settings.theme()/language()/autostart()</code></td><td>setter 齐全，无 UI 入口</td><td>M2 增加"设置"页（或侧栏底部弹出面板）</td></tr>
@@ -1582,7 +1668,7 @@ pyinstaller --noconfirm --clean ^
 <tr><td><strong>M0</strong><br>能跑起来</td><td>修 B-01（<code>month_summary</code> 解包）、B-03（精确 pin 依赖）、新建 <code>ui/kit.py</code> 收敛触点、修 README 的 8 处不一致、补 <code>.gitignore</code></td><td>① 干净 venv <code>pip install -r requirements.txt</code> 后 <code>python main.py</code> 无异常；② 五页可切换、仪表盘显示金额；③ <code>python -W error::DeprecationWarning main.py</code> 零警告；④ <code>git status --ignored</code> 无附件泄露</td><td>不动数据层、不拆包、不加功能。目标是"让基线可信"</td></tr>
 <tr><td><strong>M1</strong><br>数据地基</td><td>拆 <code>data/conn.py</code> + <code>data/schema.py</code>；实现迁移框架与 v2；路径改 <code>%APPDATA%</code>；WAL + <code>busy_timeout</code> + <code>tx()</code>；备份改在线 API + zip + 校验</td><td>① 用当前 <code>init_db()</code> 造一个含 200 行数据的"旧库"，升级后 <code>user_version=2</code> 且逐条数据一致、金额零误差；② 故意中断迁移 → 从快照恢复且库可用；③ 把一个 <code>.db</code> 重命名为 <code>moneybook.db</code> 冒充 → 被识别并拒绝；④ 备份 zip → 删库 → 还原 → 记账与附件条数一致</td><td>不动 UI 逻辑；<code>db.py</code> 保留为门面，页面一行不改</td></tr>
 <tr><td><strong>M2</strong><br>功能闭环</td><td>按需求矩阵补 13 个 ❌ 与 10 个 🟡：记账（标签/凭证/分类管理/预算/导出）、库存（借还/流水/搜索）、收藏（抓标题降级方案/标签筛选）、密码本（懒解密/自动锁/5s 剪贴板/TOTP/生成器）、设置页（主题/语言/自启/小窗）、i18n 接入</td><td>① 需求矩阵 28 项全部 ✅；② 每模块"增删改查 + 导出"往返无错；③ CSV 用 Excel 打开无乱码；④ 密码本 100 条解锁 &lt; 1s、复制响应 &lt; 100ms</td><td>不做小窗形态改造；不做加密格式 v2（只做 key 缓存）</td></tr>
-<tr><td><strong>M3</strong><br>小窗与自启</td><td>PanelHost 三实现；剪贴板/FilePicker 导入；吸附（工作区 + DPI + 多屏）；位置持久化；复制/移动的结果反馈；注册表自启 + 单实例</td><td>① Win10/Win11 真机 125% DPI 双屏下位置记忆误差 ≤ 2px；② 拔掉副屏后小窗不越界；③ 1000 个文件批量移动零丢失（前后 hash 对比）；④ 重启系统后 60s 内自动出现；⑤ 双击两次只有一个实例</td><td>不追求 OS 级拖放（D2 只做技术验证，不进排期）</td></tr>
+<tr><td><strong>M3</strong><br>小窗与自启</td><td>PanelHost 三实现；<strong>文件双通道接入</strong>（E1 spike → E2 覆盖窗 / Ctrl+V + 按钮 + FilePicker，汇入同一 <code>stage_files</code>）；吸附（工作区 + DPI + 多屏）；位置持久化；复制/移动的结果反馈；注册表自启 + 单实例</td><td>① Win10/Win11 真机 125% DPI 双屏下位置记忆误差 ≤ 2px；② 拔掉副屏后小窗不越界；③ 1000 个文件批量移动零丢失（前后 hash 对比）；④ 重启系统后 60s 内自动出现；⑤ 双击两次只有一个实例；⑥ <strong>拖入与粘贴各自通过 §10.4 的交互验收</strong>（各 5 条以上用例）；⑦ 小窗隐藏后覆盖窗同步消失（无幽灵窗口）</td><td>不做 DLL 注入 / 全局钩子；不追求"直接把 drop target 挂到 Flet 窗口本体上"（E3 已否决）。拖入若真机不通过，按决策 D11 降级为 <code>paste</code> 并记为最高优先级缺陷，不静默过关</td></tr>
 <tr><td><strong>M4</strong><br>安全硬化</td><td>密文格式 v2（版本字节 + 参数入库 + AAD）；改主密码流程；日志脱敏；删除 <code>ledger.amount</code> 影子列（v3 迁移）</td><td>① 篡改任一密文 → 解密失败但不崩、不影响其他条目；② 改主密码后全部条目可解；③ 迁移脚本幂等（连跑两次结果一致）；④ 日志中 grep 不到任何明文密码/主密码</td><td>不做进程隔离、不做密钥硬件保护（超出定位）</td></tr>
 <tr><td><strong>M5</strong><br>打包发布</td><td>onedir 打包 + 图标/版本文件 + 日志与顶层异常 + 干净虚机验收 + README 重写 + 发布检查单</td><td>§6.6 的 11 项全过；冷启动 ≤ 5s；首启无缺失 DLL/无 Python 依赖；卸载无残留启动项</td><td>不做安装器（除非用户明确要求 NSIS/Inno）</td></tr>
 </tbody>
@@ -1607,7 +1693,7 @@ pyinstaller --noconfirm --clean ^
 <tr><td>库存</td><td>新增物品、±数量并留流水、设低库存阈值看预警、借出并归还、搜索排序、导出</td><td>流水条数 = 变更次数；借还后 <code>returned=1</code> 且有归还日期</td></tr>
 <tr><td>收藏夹</td><td>粘贴 URL 自动带出标题（无网时优雅降级）、标签筛选、点击用默认浏览器打开</td><td>断网状态下新增不阻塞、不报错，标题回落为域名</td></tr>
 <tr><td>密码本</td><td>设主密码 → 重启 → 解锁 → 新增/复制/TOTP/生成器 → 静置自动锁 → 改主密码</td><td>复制后 5s 剪贴板为空；静置 5min 后页面转锁定态</td></tr>
-<tr><td>悬浮小窗</td><td>开关、拖动、吸附、记住位置、批量暂存、复制/移动、同名重命名</td><td>同名文件落地为 <code>报告(1).pdf</code>；重启后位置一致</td></tr>
+<tr><td>悬浮小窗</td><td>开关、拖动、吸附、记住位置、<strong>拖入文件</strong>、<strong>Ctrl+V 粘贴文件</strong>、批量暂存、复制/移动、同名重命名</td><td>同名文件落地为 <code>报告(1).pdf</code>；重启后位置一致；两种导入方式均可用（细则见 10.4）</td></tr>
 <tr><td>设置</td><td>切换深浅色（含跟随系统）、切换中英文、开关开机自启、开关小窗</td><td>切换语言后导航与页面文案同步变化；自启状态回读一致</td></tr>
 </tbody>
 </table>
@@ -1641,6 +1727,29 @@ pyinstaller --noconfirm --clean ^
   <li><strong>降级被拒</strong>：把 <code>user_version</code> 手工改成 99 → 旧版程序拒绝启动并给出可读提示，<strong>不修改库</strong>。</li>
   <li><strong>隐私不外泄</strong>：<code>git status --ignored</code> 与打包产物中均不含 <code>moneybook.db</code>、<code>attachments/</code>。</li>
 </ol>
+
+<h3 id="s10-4">10.4 小窗文件接入专项验收</h3>
+
+<p>拖入与粘贴是两套完全不同的实现，必须<strong>分开验收、分别签字</strong>。判定口径：任何一条不通过即该项不通过，不接受"整体可用"的模糊结论。</p>
+
+<table>
+<thead><tr><th style="width:9%">通道</th><th style="width:6%">#</th><th style="width:45%">用例</th><th style="width:40%">通过标准</th></tr></thead>
+<tbody>
+<tr><td rowspan="6"><strong>拖入</strong></td><td>D-1</td><td>从资源管理器拖 1 个文件到投放区</td><td>释放后立刻出现在暂存列表并默认选中；小窗不失去焦点异常</td></tr>
+<tr><td>D-2</td><td>拖 20 个文件（含中文名/长文件名/无扩展名）</td><td>20 条全部入列，顺序稳定，无乱码，无遗漏</td></tr>
+<tr><td>D-3</td><td>拖入一个文件夹</td><td>作为<strong>一项</strong>入列（默认）；开启 <code>panel_recurse_dirs</code> 后展开为内部文件</td></tr>
+<tr><td>D-4</td><td>拖入非文件内容（选中的一段文字、浏览器里的链接）</td><td>忽略并提示"仅支持文件/文件夹"，暂存区不变</td></tr>
+<tr><td>D-5</td><td>小窗隐藏 / 最小化后再拖放</td><td>覆盖窗同步消失，桌面上不接收任何拖放（无幽灵窗口）</td></tr>
+<tr><td>D-6</td><td>125% DPI + 双屏：把小窗拖到副屏后重复 D-1</td><td>投放区与覆盖窗仍精确重合（偏差 ≤ 2px），拖入正常</td></tr>
+<tr><td rowspan="5"><strong>粘贴</strong></td><td>P-1</td><td>资源管理器 Ctrl+C 3 个文件 → 小窗空白处 Ctrl+V</td><td>3 条入列；再次 Ctrl+V 不重复添加（去重生效）</td></tr>
+<tr><td>P-2</td><td>剪贴板是纯文本时在小窗 Ctrl+V</td><td>提示"剪贴板里没有文件"，暂存区不变，<strong>不崩溃</strong></td></tr>
+<tr><td>P-3</td><td>备注/搜索框中 Ctrl+V</td><td>正常粘贴<strong>文本</strong>，不触发文件导入</td></tr>
+<tr><td>P-4</td><td>点"粘贴文件"按钮（不按快捷键）</td><td>与 P-1 结果一致（按钮作为确定性兜底始终可用）</td></tr>
+<tr><td>P-5</td><td>剪贴板文件在粘贴前被删除/移动</td><td>该条计入"失败项"并给出原因，其余条目正常入列（不是整体失败）</td></tr>
+<tr><td><strong>合并</strong></td><td>C-1</td><td>先拖入 A、再粘贴 A</td><td>暂存区只有一条 A（三通道共用同一 dedup 逻辑）</td></tr>
+</tbody>
+</table>
+
 <h2 id="s11"><span class="num">11</span>附录</h2>
 
 <h3 id="s11-1">A. 关键接口基线（写作时点的事实）</h3>
@@ -1654,7 +1763,7 @@ pyinstaller --noconfirm --clean ^
 <tr><td>密文格式 <code>base64(salt‖nonce‖ct)</code>，KDF 参数硬编码</td><td><a href="file:///workspace/moneybook-gl1qher6/crypto.py#L27-L83">crypto.py:27-83</a></td><td>v2 需版本字节与参数入库；过渡期先做 key 缓存</td></tr>
 <tr><td>verifier 是"固定明文加密"</td><td><a href="file:///workspace/moneybook-gl1qher6/crypto.py#L90-L100">crypto.py:90-100</a></td><td>可离线爆破（不可避免）；靠迭代次数与弱密码提示缓解，威胁模型要写清</td></tr>
 <tr><td>页面导航四元组 + 每次重建</td><td><a href="file:///workspace/moneybook-gl1qher6/main.py#L22-L56">main.py:22-56</a></td><td>改 <code>PageSpec</code>，用适配器渐进迁移</td></tr>
-<tr><td>小窗为 overlay，无拖放入口</td><td><a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L109-L129">filepanel.py:109-129</a>、<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L79-L85">79-85</a></td><td>PanelHost 抽象 + 剪贴板导入</td></tr>
+<tr><td>小窗为 overlay，无文件接入入口</td><td><a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L109-L129">filepanel.py:109-129</a>、<a href="file:///workspace/moneybook-gl1qher6/filepanel.py#L79-L85">79-85</a></td><td>PanelHost 抽象 + 拖入/粘贴双通道统一 sink（D10/D11）</td></tr>
 <tr><td>自启写 <code>.bat</code> + <code>.url</code>，<code>_main_path()</code> 硬指 <code>main.py</code></td><td><a href="file:///workspace/moneybook-gl1qher6/trayapi.py#L48-L85">trayapi.py:48-85</a></td><td>改注册表 Run + <code>sys.frozen</code> 分支</td></tr>
 <tr><td>DB 路径 = <code>__file__</code> 目录</td><td><a href="file:///workspace/moneybook-gl1qher6/db.py#L23-L25">db.py:23-25</a></td><td>改 <code>%APPDATA%</code> + 便携标记 + 老库迁移</td></tr>
 <tr><td><code>requirements.txt</code> 无上界</td><td><a href="file:///workspace/moneybook-gl1qher6/requirements.txt">requirements.txt</a></td><td>精确 pin 到 0.24.1 世代</td></tr>
@@ -1674,6 +1783,7 @@ pyinstaller --noconfirm --clean ^
 <tr><td>4</td><td>首次运行是否弹 Windows 防火墙允许提示（本地端口）</td><td>会弹 → README 与首启提示里主动解释"仅本机回环，不联网"</td></tr>
 <tr><td>5</td><td>125%/150% DPI 与双屏下的窗口/控件坐标换算</td><td>偏差大 → 只持久化"相对工作区的比例"而非绝对像素</td></tr>
 <tr><td>6</td><td>剪贴板读 <code>CF_HDROP</code>（ctypes）在资源管理器 Ctrl+C 后可用</td><td>失败 → 退化为 FilePicker 选择文件</td></tr>
+<tr><td>6b</td><td><strong>目标 Flet 版本是否提供"OS 文件拖入"事件</strong>（E1 spike）；以及自建覆盖窗 E2 能否稳定跟随小窗（移动/DPI/隐藏）</td><td>E1 无、E2 不稳 → <code>panel_drop_mode=paste</code> 降级并在 README 标注"拖入暂不可用"，同时列为最高优先级缺陷（决策 D11）</td></tr>
 <tr><td>7</td><td><code>webbrowser.open</code> 在打包后能否正确唤起默认浏览器</td><td>失败 → 改用 <code>os.startfile</code>（Windows 专用）</td></tr>
 <tr><td>8</td><td>tkinter 改用 <code>FilePicker</code> 后目录选择是否可用</td><td>失败 → 保留 tkinter 并接受体积/闪窗代价</td></tr>
 </tbody>
@@ -1693,7 +1803,8 @@ pyinstaller --noconfirm --clean ^
 <tr><td>D7</td><td>数据根目录 <code>%APPDATA%\MoneyBook</code> + 便携标记 + 复制式迁移</td><td><a href="#s6-2">6.2</a></td><td>继续写程序目录；写 <code>%LOCALAPPDATA%</code></td></tr>
 <tr><td>D8</td><td>WAL 开启 + 在线备份 + 同步盘降级</td><td><a href="#s3-6">3.6</a></td><td>不开 WAL 只改文档；开 WAL 但保留文件拷贝备份</td></tr>
 <tr><td>D9</td><td>金额改整数分存储</td><td><a href="#s3-2">3.2</a></td><td>维持 REAL；用 DECIMAL</td></tr>
-<tr><td>D10</td><td>文件进小窗：剪贴板 + FilePicker 为主，OS 拖放为增强</td><td><a href="#s5-2">5.2</a></td><td>只等 Flet 原生拖放；强上 OLE</td></tr>
+<tr><td>D10</td><td>文件进小窗：拖入 + 粘贴双通道，三通道共用 <code>stage_files</code></td><td><a href="#s5-2">5.2</a> / <a href="#s10-4">10.4</a></td><td>只做粘贴；只等 Flet 原生；注入 Flutter 进程（E3）</td></tr>
+<tr><td>D11</td><td>拖入实现：E1 原生优先 → E2 覆盖投放窗兜底，<code>panel_drop_mode</code> 可降级</td><td><a href="#s5-2">5.2</a></td><td>DLL 注入 / 全局钩子；用 Tk 承载面板（E4）</td></tr>
 </tbody>
 </table>
 
@@ -1724,7 +1835,7 @@ pyinstaller --noconfirm --clean ^
 <p style="font-size:13px;color:var(--muted)">
 文档版本 v1.0 · 2026-12-27 · 依据提交 <code>720a060</code> 与《需求文档.md》v1.1<br>
 本文档只做设计与评审，<strong>未修改任何业务代码</strong>。实施顺序见 <a href="#s9">§9</a>，回退开关见 <a href="#s7">§7.1</a>。<br>
-下一步建议：先评审 D1–D10 十项决策（尤其 D4 Flet 版本与 D10 拖放降级），确认后再进入 M0。
+下一步建议：先评审 D1–D11 十一项决策（尤其 D4 Flet 版本、D10/D11 小窗文件接入），确认后再进入 M0。
 </p>
 
 </main>
