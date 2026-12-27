@@ -1,0 +1,121 @@
+"""
+settings.py — MoneyBook 设置管理
+
+设置在 db.py 的 setting 表里以 KV 形式存储。
+本模块负责：默认值、类型转换、便捷读写。
+
+设置项：
+  theme            主题：light / dark / system
+  language         语言：zh / en
+  panel_enabled    悬浮小窗开关：0 / 1
+  panel_x, panel_y 小窗位置（像素，-1 表示未设置过）
+  autostart        开机自启：0 / 1
+  totp_enabled     密码本 TOTP 开关（预留）
+  last_unlock      上次解锁时间戳
+"""
+
+from db import get_setting, set_setting
+
+# 默认值表
+DEFAULTS = {
+    "theme": "system",
+    "language": "zh",
+    "panel_enabled": "0",
+    "panel_x": "-1",
+    "panel_y": "-1",
+    "autostart": "0",
+    "pin_window": "1",
+}
+
+
+# ---------------------------------------------------------------
+# 基础读写
+# ---------------------------------------------------------------
+
+def get(key, default=None):
+    """读取设置；库中不存在时返回 DEFAULTS 里的默认值。"""
+    if default is None:
+        default = DEFAULTS.get(key)
+    val = get_setting(key, default)
+    return val if val is not None else default
+
+
+def set_(key, value):
+    """写入设置（值统一转字符串存库）。"""
+    set_setting(key, str(value))
+
+
+# ---------------------------------------------------------------
+# 类型化便捷接口
+# ---------------------------------------------------------------
+
+def get_bool(key, default=False):
+    val = get(key)
+    if val is None:
+        return default
+    return str(val).lower() in ("1", "true", "yes", "on")
+
+
+def set_bool(key, value: bool):
+    set_(key, "1" if value else "0")
+
+
+def get_int(key, default=0):
+    try:
+        return int(get(key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def set_int(key, value: int):
+    set_(key, str(int(value)))
+
+
+# ---------------------------------------------------------------
+# 常用项快捷方法
+# ---------------------------------------------------------------
+
+def theme():
+    return get("theme", "system")
+
+
+def set_theme(v):
+    set_("theme", v)
+
+
+def language():
+    return get("language", "zh")
+
+
+def set_language(v):
+    set_("language", v)
+
+
+def panel_enabled():
+    return get_bool("panel_enabled", False)
+
+
+def set_panel_enabled(v: bool):
+    set_bool("panel_enabled", v)
+
+
+def autostart():
+    return get_bool("autostart", False)
+
+
+def set_autostart(v: bool):
+    set_bool("autostart", v)
+
+
+def panel_pos():
+    """返回 (x, y)，未设置过返回 None。"""
+    x = get_int("panel_x", -1)
+    y = get_int("panel_y", -1)
+    if x < 0 or y < 0:
+        return None
+    return x, y
+
+
+def set_panel_pos(x, y):
+    set_int("panel_x", x)
+    set_int("panel_y", y)
