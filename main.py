@@ -30,6 +30,7 @@ NAV_ITEMS = [
 
 DOCK_H = DOCK_HEIGHT   # 底栏高度，与 ui/nav.py 保持一致
 PANEL_GAP = 8          # 面板距底栏间距
+PANEL_MAX_H = 460      # 工具箱面板高度上限
 
 
 def main(page: ft.Page):
@@ -74,7 +75,12 @@ def main(page: ft.Page):
             quick.content = panel_body()
             page.update()
 
-    # ---- 快捷面板 ----
+    # ---- 工具箱面板 ----
+    def go(key):
+        """点工具箱里的页面入口：切页并收起面板。"""
+        switch(key)
+        set_panel(False)
+
     def panel_body():
         """每次打开重算，避免「小窗开/关」「主题」显示过期值。"""
         t = tokens(page)
@@ -83,10 +89,12 @@ def main(page: ft.Page):
             ft.ThemeMode.LIGHT: "浅色",
             ft.ThemeMode.DARK: "深色",
         }.get(page.theme_mode, "跟随系统")
+        lang_text = {"zh": "中文", "en": "English"}.get(settings.language(), "中文")
 
         def row(icon, title, value, on_click=None):
             return ft.Container(
-                border_radius=8, padding=10, bgcolor=t["row"],
+                border_radius=8, bgcolor=t["row"],
+                padding=ft.padding.symmetric(horizontal=10, vertical=8),
                 ink=bool(on_click), on_click=on_click,
                 content=ft.Row([
                     ft.Icon(icon, size=17, color=t["off"]),
@@ -95,20 +103,37 @@ def main(page: ft.Page):
                 ], spacing=10),
             )
 
+        def nav_row(key, label, icon):
+            on = key == dock.selected
+            return ft.Container(
+                border_radius=8, bgcolor=t["row"], ink=True,
+                padding=ft.padding.symmetric(horizontal=10, vertical=8),
+                on_click=lambda e, k=key: go(k),
+                content=ft.Row([
+                    ft.Icon(icon, size=17, color=t["accent"] if on else t["off"]),
+                    ft.Text(label, size=13, color=t["on"], expand=True,
+                            weight=ft.FontWeight.W_600 if on else ft.FontWeight.W_400),
+                    ft.Icon(ft.icons.CHEVRON_RIGHT, size=16, color=t["off"]),
+                ], spacing=10),
+            )
+
         return ft.Column([
-            ft.Text("快捷", size=15, weight=ft.FontWeight.BOLD, color=t["on"]),
-            ft.Text("小窗 / 主题 / 语言 / 备份", size=12, color=t["off"]),
+            ft.Text("工具箱", size=15, weight=ft.FontWeight.BOLD, color=t["on"]),
+            ft.Text("全部分页与常用工具", size=12, color=t["off"]),
+            *[nav_row(k, lbl, ic) for k, lbl, ic, _ in NAV_ITEMS],
+            ft.Divider(height=9, thickness=1, color=t["panel_line"]),
             row(ft.icons.PICTURE_IN_PICTURE_OUTLINED, "悬浮文件中转小窗",
                 "开" if settings.panel_enabled() else "关",
                 on_click=lambda e: toggle_panel()),
             row(ft.icons.WB_SUNNY_OUTLINED, "主题", theme_text),
+            row(ft.icons.TRANSLATE, "语言", lang_text),
             row(ft.icons.STORAGE_OUTLINED, "整库备份", "导出 / 还原"),
-        ], spacing=12)
+        ], spacing=6, scroll=ft.ScrollMode.AUTO, expand=True)
 
     def panel_height():
-        """上限 400；窗口变矮时同步收敛，避免溢出。"""
+        """上限 460；窗口变矮时同步收敛，避免溢出。"""
         h = page.height or 720
-        return max(240, min(400, h - DOCK_H - 24))
+        return max(260, min(PANEL_MAX_H, h - DOCK_H - 24))
 
     def set_panel(on: bool):
         t = tokens(page)
@@ -123,7 +148,7 @@ def main(page: ft.Page):
         page.update()
 
     quick = ft.Container(
-        width=300, height=400, left=12, bottom=PANEL_GAP, visible=False,
+        width=300, height=PANEL_MAX_H, left=12, bottom=PANEL_GAP, visible=False,
         bgcolor=tokens(page)["panel"],
         border=ft.border.all(1, tokens(page)["panel_line"]),
         border_radius=10, shadow=tokens(page)["shadow"],

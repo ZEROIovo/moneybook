@@ -103,7 +103,7 @@ class Dock:
         ], spacing=4, tight=True)
         self._launch = ft.Container(
             width=40, height=40, border_radius=10, ink=True, ink_color=t["ink"],
-            alignment=ft.alignment.center,
+            alignment=ft.alignment.center, tooltip="工具箱",
             on_click=lambda e: self.on_open_panel(),
             on_hover=self._hover_launcher,
             content=grid,
@@ -123,7 +123,7 @@ class Dock:
             ft.IconButton(ft.icons.PICTURE_IN_PICTURE_OUTLINED, icon_size=19, icon_color=t["off"],
                           tooltip="悬浮文件中转小窗", on_click=lambda e: self.on_toggle_panel()),
             ft.IconButton(ft.icons.TUNE_ROUNDED, icon_size=19, icon_color=t["off"],
-                          tooltip="快捷面板", on_click=lambda e: self.on_open_panel()),
+                          tooltip="工具箱", on_click=lambda e: self.on_open_panel()),
         ]
         return ft.Container(
             height=DOCK_HEIGHT,
