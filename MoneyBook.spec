@@ -131,6 +131,7 @@ a_main = Analysis(
         "pages.secrets",
         "utils.export",
         "utils.i18n",
+        "ui.nav",
     ],
     hookspath=[],
     hooksconfig={},

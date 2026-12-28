@@ -98,12 +98,15 @@ pyinstaller -F -w -n MoneyBook main.py
 
 ```
 moneybook/
-├─ main.py              # Flet 主入口：侧边导航 + 页面切换 + 小窗开关
+├─ main.py              # Flet 主入口：底部导航 + 页面切换 + 快捷面板
 ├─ db.py                # SQLite 数据层：9 张表、全部 CRUD、备份/恢复
 ├─ crypto.py            # PBKDF2 密钥派生 + AES-256-GCM 加解密 + 主密码校验器
 ├─ settings.py          # KEY-VALUE 设置层（主题/语言/小窗位置/自启开关…）
 ├─ trayapi.py           # Windows 开机自启（.url → .bat）
 ├─ filepanel.py         # 悬浮文件中转小窗（主应用内组件）
+├─ ui/
+│  ├─ __init__.py
+│  └─ nav.py            # 底部 dock：主题 tokens + Dock 组件
 ├─ pages/
 │  ├─ __init__.py
 │  ├─ dashboard.py      # 总览
