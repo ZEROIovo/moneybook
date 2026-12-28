@@ -3,7 +3,8 @@ main.py — MoneyBook 主入口
 
 职责：
   1. 初始化数据库（首次运行自动建表 + 写入学生向默认分类）
-  2. 启动 Flet 主窗口：左侧导航（仪表盘 / 记账 / 库存 / 收藏夹 / 密码本）
+  2. 启动 Flet 主窗口：底部导航（仪表盘 / 记账 / 库存 / 收藏夹 / 密码本）
+     + 四宫格启动按钮 → 快捷面板
   3. 按设置决定是否加载悬浮文件中转小窗（主应用内组件）
 """
 
@@ -11,9 +12,9 @@ import flet as ft
 
 import db
 import settings
-import trayapi
 from pages import dashboard, ledger, inventory, bookmarks, secrets
 from filepanel import FilePanel
+from ui.nav import DOCK_HEIGHT, Dock, tokens
 
 # ---------------------------------------------------------------
 # 导航定义
@@ -27,19 +28,23 @@ NAV_ITEMS = [
     ("secrets", "密码本", ft.icons.KEY_OUTLINED, secrets),
 ]
 
+DOCK_H = DOCK_HEIGHT   # 底栏高度，与 ui/nav.py 保持一致
+PANEL_GAP = 8          # 面板距底栏间距
+
 
 def main(page: ft.Page):
     # ---- 初始化 DB ----
     db.init_db()
 
     page.title = "MoneyBook"
+    page.padding = 0                       # 底栏要贴窗口四边，去掉 Page 默认 10px 边距
     page.window.width = 1080
     page.window.height = 720
     page.window.min_width = 900
     page.window.min_height = 600
     page.theme_mode = ft.ThemeMode.SYSTEM
 
-    # ---- 内容区 ----
+    # ---- 内容区（页面注入点，pages/* 不变）----
     content = ft.Container(expand=True, padding=24)
 
     # 悬浮小窗实例（可空）
@@ -48,40 +53,15 @@ def main(page: ft.Page):
     # ---- 切换页面 ----
     def switch(key):
         mod = dict((k, m) for k, _, _, m in NAV_ITEMS).get(key)
-        if not mod or not hasattr(mod, "build"):
-            content.content = ft.Text("模块开发中…")
-            page.update()
-            return
-        content.content = mod.build(page)
+        content.content = (
+            mod.build(page) if mod and hasattr(mod, "build") else ft.Text("模块开发中…")
+        )
+        dock.selected = key
+        dock.refresh()                      # 重算 5 个 Tab 的胶囊 / 文字图标 / 黄条
         page.update()
 
-    # ---- 侧边导航 ----
-    def nav_btn(key, label, icon):
-        return ft.Container(
-            content=ft.Row([ft.Icon(icon), ft.Text(label, size=15)], spacing=12),
-            padding=14,
-            border_radius=10,
-            on_click=lambda e: switch(key),
-            ink=True,
-        )
-
-    sidebar = ft.Container(
-        width=190,
-        padding=16,
-        content=ft.Column(
-            [
-                ft.Row([ft.Icon(ft.icons.ACCOUNT_BALANCE_WALLET),
-                        ft.Text("MoneyBook", size=20, weight=ft.FontWeight.BOLD)]),
-                ft.Divider(height=20),
-                *[nav_btn(k, lbl, ic) for k, lbl, ic, _ in NAV_ITEMS],
-                ft.Container(expand=True),
-            ],
-            spacing=6,
-        ),
-    )
-
-    # ---- 悬浮小窗开关按钮 ----
-    def toggle_panel(e):
+    # ---- 悬浮小窗开关 ----
+    def toggle_panel(e=None):
         nonlocal panel
         on = not settings.panel_enabled()
         settings.set_panel_enabled(on)
@@ -90,26 +70,109 @@ def main(page: ft.Page):
             panel.show()
         elif panel is not None:
             panel.toggle()
+        if quick.visible:                   # 面板开着时同步行尾「开 / 关」
+            quick.content = panel_body()
+            page.update()
 
-    topbar = ft.Row(
-        [ft.Container(expand=True),
-         ft.IconButton(ft.icons.PICTURE_IN_PICTURE_OUTLINED,
-                        tooltip="悬浮文件中转小窗", on_click=toggle_panel)],
+    # ---- 快捷面板 ----
+    def panel_body():
+        """每次打开重算，避免「小窗开/关」「主题」显示过期值。"""
+        t = tokens(page)
+        theme_text = {
+            ft.ThemeMode.SYSTEM: "跟随系统",
+            ft.ThemeMode.LIGHT: "浅色",
+            ft.ThemeMode.DARK: "深色",
+        }.get(page.theme_mode, "跟随系统")
+
+        def row(icon, title, value, on_click=None):
+            return ft.Container(
+                border_radius=8, padding=10, bgcolor=t["row"],
+                ink=bool(on_click), on_click=on_click,
+                content=ft.Row([
+                    ft.Icon(icon, size=17, color=t["off"]),
+                    ft.Text(title, size=13, color=t["on"], expand=True),
+                    ft.Text(value, size=12, color=t["off"]),
+                ], spacing=10),
+            )
+
+        return ft.Column([
+            ft.Text("快捷", size=15, weight=ft.FontWeight.BOLD, color=t["on"]),
+            ft.Text("小窗 / 主题 / 语言 / 备份", size=12, color=t["off"]),
+            row(ft.icons.PICTURE_IN_PICTURE_OUTLINED, "悬浮文件中转小窗",
+                "开" if settings.panel_enabled() else "关",
+                on_click=lambda e: toggle_panel()),
+            row(ft.icons.WB_SUNNY_OUTLINED, "主题", theme_text),
+            row(ft.icons.STORAGE_OUTLINED, "整库备份", "导出 / 还原"),
+        ], spacing=12)
+
+    def panel_height():
+        """上限 400；窗口变矮时同步收敛，避免溢出。"""
+        h = page.height or 720
+        return max(240, min(400, h - DOCK_H - 24))
+
+    def set_panel(on: bool):
+        t = tokens(page)
+        if on:
+            quick.height = panel_height()
+            quick.content = panel_body()
+            quick.bgcolor = t["panel"]
+            quick.border = ft.border.all(1, t["panel_line"])
+            quick.shadow = t["shadow"]
+        quick.visible = scrim.visible = on
+        dock.set_panel_open(on)
+        page.update()
+
+    quick = ft.Container(
+        width=300, height=400, left=12, bottom=PANEL_GAP, visible=False,
+        bgcolor=tokens(page)["panel"],
+        border=ft.border.all(1, tokens(page)["panel_line"]),
+        border_radius=10, shadow=tokens(page)["shadow"],
+        padding=18,
     )
 
-    page.add(
-        ft.Row(
-            [
-                sidebar,
-                ft.VerticalDivider(width=1),
-                ft.Column([topbar, content], expand=True, spacing=0),
-            ],
-            expand=True,
-        )
+    # 遮罩必须有极小 alpha，否则 Flet 里无命中区域，点空白关不掉面板
+    scrim = ft.Container(
+        expand=True, visible=False,
+        bgcolor=ft.colors.with_opacity(0.001, "black"),
+        on_click=lambda e: set_panel(False),
     )
+
+    # ---- 底部导航 ----
+    dock = Dock(page, NAV_ITEMS, switch,
+                on_toggle_panel=lambda: toggle_panel(),
+                on_open_panel=lambda: set_panel(not quick.visible))
+
+    # ---- Esc 关面板；窗口缩放 / 系统深浅色变化时同步 ----
+    def on_key(e):
+        if e.key == "Escape" and quick.visible:
+            set_panel(False)
+
+    def on_resize(e):
+        if quick.visible:
+            quick.height = panel_height()
+            page.update()
+
+    def on_brightness(e):
+        """SYSTEM 主题下系统深浅色变化：重新取色（Dock 只改属性，不重建）。"""
+        t = tokens(page)
+        dock.refresh()
+        if quick.visible:
+            quick.bgcolor = t["panel"]
+            quick.border = ft.border.all(1, t["panel_line"])
+            quick.content = panel_body()
+        page.update()
+
+    page.on_keyboard_event = on_key
+    page.on_resize = on_resize
+    page.on_platform_brightness_change = on_brightness
+
+    page.add(ft.Column([
+        ft.Stack([content, scrim, quick], expand=True),
+        dock.bar,
+    ], spacing=0, expand=True))
 
     # ---- 默认页 ----
-    switch("dashboard")
+    switch(NAV_ITEMS[0][0])
 
     # ---- 若设置里小窗已开启，加载小窗（随主应用启动）----
     if settings.panel_enabled():
