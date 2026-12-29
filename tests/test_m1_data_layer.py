@@ -229,7 +229,7 @@ class MigrationTests(unittest.TestCase):
 
             db.init_db()
 
-            self.assertEqual(user_version(db.DB_PATH), 3)
+            self.assertEqual(user_version(db.DB_PATH), db_migrations.SCHEMA_VERSION)
             self.assertEqual(integrity(db.DB_PATH), "ok")
             after = row_counts(db.DB_PATH)
             # 业务表行数必须完全一致；ledger_category 因修复约束会补回收入「其他」
@@ -266,7 +266,7 @@ class MigrationTests(unittest.TestCase):
             for _ in range(3):
                 db.init_db()
             self.assertEqual(schema_signature(db.DB_PATH), baseline)
-            self.assertEqual(user_version(db.DB_PATH), 3)
+            self.assertEqual(user_version(db.DB_PATH), db_migrations.SCHEMA_VERSION)
 
     def test_failed_migration_keeps_original(self):
         with Sandbox() as box:
@@ -289,13 +289,13 @@ class MigrationTests(unittest.TestCase):
 
             # 恢复注册表后可正常升级
             db.init_db()
-            self.assertEqual(user_version(db.DB_PATH), 3)
+            self.assertEqual(user_version(db.DB_PATH), db_migrations.SCHEMA_VERSION)
             self.assertEqual(row_counts(db.DB_PATH)["ledger_category"], 14)
 
     def test_new_database_schema_and_seed(self):
         with Sandbox() as box:
             db.init_db()
-            self.assertEqual(user_version(db.DB_PATH), 3)
+            self.assertEqual(user_version(db.DB_PATH), db_migrations.SCHEMA_VERSION)
             self.assertEqual(integrity(db.DB_PATH), "ok")
 
             conn = sqlite3.connect(db.DB_PATH)
@@ -322,7 +322,7 @@ class MigrationTests(unittest.TestCase):
 
             db.init_db()
 
-            self.assertEqual(user_version(db.DB_PATH), 3)
+            self.assertEqual(user_version(db.DB_PATH), db_migrations.SCHEMA_VERSION)
             self.assertEqual(integrity(db.DB_PATH), "ok")
             rows = category_rows(db.DB_PATH)
             defaults = [r for r in rows if r[3] == 1]
@@ -409,7 +409,7 @@ class BackupTests(unittest.TestCase):
                 zf.extract("moneybook.db", box.path("check"))
             extracted = box.path("check", "moneybook.db")
             self.assertEqual(integrity(extracted), "ok")
-            self.assertEqual(user_version(extracted), 3)
+            self.assertEqual(user_version(extracted), db_migrations.SCHEMA_VERSION)
             conn = sqlite3.connect(extracted)
             try:
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM ledger").fetchone()[0], 2)
@@ -432,7 +432,7 @@ class BackupTests(unittest.TestCase):
 
             self.assertEqual(len(db.list_ledger()), 2)
             self.assertEqual(len(db.list_secrets()), 1)
-            self.assertEqual(user_version(db.DB_PATH), 3)
+            self.assertEqual(user_version(db.DB_PATH), db_migrations.SCHEMA_VERSION)
             self.assertEqual(len(category_rows(db.DB_PATH)), 14)
             self.assertEqual(
                 sorted(r[2] for r in category_rows(db.DB_PATH) if r[1] == "其他"),
@@ -503,7 +503,7 @@ class BackupTests(unittest.TestCase):
 
             db.restore_from(legacy)
 
-            self.assertEqual(user_version(db.DB_PATH), 3)
+            self.assertEqual(user_version(db.DB_PATH), db_migrations.SCHEMA_VERSION)
             self.assertEqual(len(db.list_ledger()), 3)
             self.assertIn("enc_version", table_columns(db.DB_PATH, "secret"))
             self.assertEqual(len(category_rows(db.DB_PATH)), 14)
@@ -566,7 +566,7 @@ class RobustnessTests(unittest.TestCase):
             self.assertFalse(os.path.exists(snapshot + "-wal"))
 
             db.init_db()
-            self.assertEqual(user_version(db.DB_PATH), 3)
+            self.assertEqual(user_version(db.DB_PATH), db_migrations.SCHEMA_VERSION)
             self.assertEqual(len(category_rows(db.DB_PATH)), 15)  # 14 默认 + 1 自定义
 
     def test_higher_version_is_rejected_without_writes(self):
@@ -839,7 +839,7 @@ class RobustnessTests(unittest.TestCase):
             with zipfile.ZipFile(path) as zf:
                 manifest = json.loads(zf.read("manifest.json"))
             self.assertEqual(manifest["app_id"], backup_service.APP_ID)
-            self.assertEqual(manifest["schema_version"], 3)
+            self.assertEqual(manifest["schema_version"], db_migrations.SCHEMA_VERSION)
 
 
 class RestoreSafetyTests(unittest.TestCase):
@@ -970,7 +970,7 @@ class HardeningTests(unittest.TestCase):
             self.assertEqual(events[0], "snapshot")
             self.assertEqual(events[1][0], "ensure")
             self.assertTrue(events[1][1], "ensure_columns 必须在迁移事务内执行")
-            self.assertEqual(user_version(db.DB_PATH), 3)
+            self.assertEqual(user_version(db.DB_PATH), db_migrations.SCHEMA_VERSION)
 
     def test_locked_high_version_raises_without_snapshot_or_restore(self):
         with Sandbox():
@@ -989,7 +989,8 @@ class HardeningTests(unittest.TestCase):
         with Sandbox():
             make_legacy_db(db.DB_PATH)
             with unittest.mock.patch.object(
-                    db_migrations, "current_version", side_effect=[1, 3]), \
+                    db_migrations, "current_version",
+                    side_effect=[1, db_migrations.SCHEMA_VERSION]), \
                     unittest.mock.patch.object(db_migrations, "_snapshot") as snap:
                 db.init_db()
             snap.assert_not_called()

@@ -13,19 +13,23 @@ db.py — MoneyBook 数据库层（SQLite）
   - 数据库文件放「用户可写、退出后仍存在」的目录（见 DATA_DIR）：
     开发态 = 项目目录；打包态 = 用户应用数据目录
   - 连接统一 WAL + busy_timeout；写操作一个逻辑操作 = 一个连接 = 一次提交
-  - 凭证图片只存「相对路径」，图片文件放 moneybook_attachments/
+  - 凭证图片只存「相对路径」，图片文件放数据目录 attachments/
 """
 
 import logging
+import math
 import os
 import pathlib
+import re
 import sqlite3
 import sys
 import time
+from collections import Counter
 from contextlib import contextmanager
-from datetime import datetime, date
+from datetime import date, datetime
 
 import db_migrations
+from services import attachments as attachment_service
 from services import backup as backup_service
 
 # 与 services.backup 共用同一把进程内锁（备份/还原/迁移互斥）
@@ -70,7 +74,9 @@ def _resolve_data_dir():
 
 DATA_DIR = _resolve_data_dir()
 DB_PATH = os.path.join(DATA_DIR, "moneybook.db")
-ATTACHMENTS_DIR = os.path.join(DATA_DIR, "moneybook_attachments")
+# 凭证图片目录（M2 起统一为 attachments/；旧的 moneybook_attachments/ 由
+# services.attachments.adopt_legacy() 在 init_db() 时迁入，读取时也会回退）
+ATTACHMENTS_DIR = os.path.join(DATA_DIR, "attachments")
 
 # 连接参数：忙等 5 秒；BEGIN IMMEDIATE 抢锁失败时再重试 3 次
 CONNECT_TIMEOUT = 5.0
@@ -227,13 +233,14 @@ def _create_all(c):
     )
     """)
 
-    # ---------- 2. 分类（可增删改，预设） ----------
+    # ---------- 2. 分类（可增删改，预设；is_active=0 为软删除） ----------
     c.execute("""
     CREATE TABLE IF NOT EXISTS ledger_category (
         id      INTEGER PRIMARY KEY AUTOINCREMENT,
         name    TEXT NOT NULL,
         type    TEXT NOT NULL,                  -- 'income' | 'expense'
         is_default INTEGER DEFAULT 1,
+        is_active INTEGER NOT NULL DEFAULT 1,   -- v4：0=已删除（历史记录仍显示原分类名）
         UNIQUE(name, type)                      -- 收入/支出各可有同名分类（如「其他」）
     )
     """)
@@ -362,6 +369,8 @@ def _init_db_locked():
             % (version, db_migrations.SCHEMA_VERSION))
 
     os.makedirs(DATA_DIR, exist_ok=True)
+    # 旧版本附件目录 moneybook_attachments/ → attachments/（新目录已存在则不动）
+    attachment_service.adopt_legacy(ATTACHMENTS_DIR)
     os.makedirs(ATTACHMENTS_DIR, exist_ok=True)
 
     # 2) 建表：新库补齐全部表，老库缺表也能补上
@@ -402,53 +411,339 @@ def set_setting(key, value):
 
 
 # ---------------------------------------------------------------
+# 记账：校验与归一化
+# ---------------------------------------------------------------
+
+class ValidationError(ValueError):
+    """输入不合法（金额 / 日期 / 类型 / 分类名 / 月份）。消息可直接展示给用户。"""
+
+
+LEDGER_TYPES = ("income", "expense")
+AMOUNT_MAX = 1_000_000_000.0            # 单笔金额上限（防误输入天文数字）
+CATEGORY_NAME_MAX = 32
+
+_MONTH_RE = re.compile(r"^(\d{4})-(\d{1,2})$")
+_DATE_RE = re.compile(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$")
+_TAG_SPLIT_RE = re.compile(r"[,，;；]+")
+
+
+def parse_amount(value):
+    """金额校验：空 / 非数字 / NaN / <=0 / 超上限 一律拒绝，返回保留 2 位小数的 float。"""
+    if value is None:
+        raise ValidationError("金额不能为空")
+    if isinstance(value, bool):
+        raise ValidationError("金额必须是数字")
+    if isinstance(value, (int, float)):
+        amount = float(value)
+    else:
+        text = str(value).strip()
+        if not text:
+            raise ValidationError("金额不能为空")
+        for ch in (",", "，", "¥", "￥", " "):
+            text = text.replace(ch, "")
+        try:
+            amount = float(text)
+        except ValueError:
+            raise ValidationError("金额必须是数字：%s" % value)
+    if math.isnan(amount) or math.isinf(amount):
+        raise ValidationError("金额必须是有限数字")
+    amount = round(amount, 2)
+    if amount <= 0:
+        raise ValidationError("金额必须大于 0")
+    if amount > AMOUNT_MAX:
+        raise ValidationError("金额超出上限（%.0f）" % AMOUNT_MAX)
+    return amount
+
+
+def parse_date(value):
+    """日期校验：接受 date/datetime 与 YYYY-MM-DD（兼容 / 和 . 分隔），返回 YYYY-MM-DD。"""
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    text = str(value or "").strip()
+    if not text:
+        raise ValidationError("日期不能为空")
+    m = _DATE_RE.match(text)
+    if not m:
+        raise ValidationError("日期格式应为 YYYY-MM-DD：%s" % text)
+    try:
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+    except ValueError:
+        raise ValidationError("日期不存在：%s" % text)
+
+
+def normalize_tags(value):
+    """标签归一并去重：支持逗号分隔字符串或列表，输出 `a,b`（空 → None）。"""
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple, set)):
+        raw = [str(v) for v in value]
+    else:
+        raw = _TAG_SPLIT_RE.split(str(value))
+    out = []
+    for tag in raw:
+        tag = " ".join(tag.split())
+        if tag and tag not in out:
+            out.append(tag)
+    return ",".join(out) or None
+
+
+def normalize_account(value):
+    """账户/支付方式归一：去首尾空白，空串存 None（避免脏数据）。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _normalize_text(value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _normalize_category(value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if len(text) > CATEGORY_NAME_MAX:
+        raise ValidationError("分类名不能超过 %d 个字符" % CATEGORY_NAME_MAX)
+    return text
+
+
+def _parse_type(value):
+    if not isinstance(value, str) or value not in LEDGER_TYPES:
+        raise ValidationError("类型只能是 income 或 expense")
+    return value
+
+
+def parse_month(value):
+    """月份校验：`YYYY-MM`（允许 `2026-2`），返回补零后的 `YYYY-MM`。"""
+    text = str(value or "").strip()
+    m = _MONTH_RE.match(text)
+    if not m:
+        raise ValidationError("月份格式应为 YYYY-MM：%s" % text)
+    year, mon = int(m.group(1)), int(m.group(2))
+    if not 1 <= mon <= 12:
+        raise ValidationError("月份不存在：%s" % text)
+    return "%04d-%02d" % (year, mon)
+
+
+def _month_bounds(month):
+    """`YYYY-MM` → [当月 1 日, 次月 1 日)；用于走 idx_ledger_date 的范围查询。"""
+    text = parse_month(month)
+    year, mon = int(text[:4]), int(text[5:])
+    start = date(year, mon, 1)
+    end = date(year + 1, 1, 1) if mon == 12 else date(year, mon + 1, 1)
+    return start.isoformat(), end.isoformat()
+
+
+def _normalize_attachment(rel):
+    """库内附件字段：只接受 attachments/ 下的相对路径。"""
+    if rel is None:
+        return None
+    normalized = attachment_service.normalize_rel(rel)
+    if normalized is None:
+        raise ValidationError("凭证路径非法（必须为相对路径）：%s" % rel)
+    return normalized
+
+
+# ---------------------------------------------------------------
 # 记账：CRUD
 # ---------------------------------------------------------------
 
+LEDGER_FIELDS = ("date", "amount", "type", "category", "account",
+                 "tags", "note", "attachment")
+
+
 def add_ledger(date_, amount, type_, category=None, account=None,
                tags=None, note=None, attachment=None):
+    """新增记录。金额/日期/类型先校验，校验不过直接抛 ValidationError（不落库）。"""
+    values = {
+        "date": parse_date(date_),
+        "amount": parse_amount(amount),
+        "type": _parse_type(type_),
+        "category": _normalize_category(category),
+        "account": normalize_account(account),
+        "tags": normalize_tags(tags),
+        "note": _normalize_text(note),
+        "attachment": _normalize_attachment(attachment),
+    }
     now = datetime.now().isoformat(timespec="seconds")
     with transaction() as c:
-        c.execute(
-            "INSERT INTO ledger(date, amount, type, category, account, tags, note, attachment, "
-            "created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (date_, amount, type_, category, account, tags, note, attachment, now, now)
+        cur = c.execute(
+            "INSERT INTO ledger(date, amount, type, category, account, tags, note, "
+            "attachment, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (values["date"], values["amount"], values["type"], values["category"],
+             values["account"], values["tags"], values["note"], values["attachment"],
+             now, now)
         )
+        return cur.lastrowid
 
 
-def list_ledger(month=None, keyword=None):
-    """month: 'YYYY-MM' 只取该月；keyword 模糊匹配分类/备注/标签。"""
-    sql = "SELECT * FROM ledger"
-    args = []
-    where = []
+def update_ledger(id_, **fields):
+    """编辑记录：同样走校验，并刷新 updated_at（created_at 不动）。返回是否命中行。"""
+    if not fields:
+        return False
+    unknown = sorted(set(fields) - set(LEDGER_FIELDS))
+    if unknown:
+        raise ValidationError("不支持的字段：%s" % "、".join(unknown))
+
+    data = {}
+    for key, value in fields.items():
+        if key == "date":
+            data[key] = parse_date(value)
+        elif key == "amount":
+            data[key] = parse_amount(value)
+        elif key == "type":
+            data[key] = _parse_type(value)
+        elif key == "category":
+            data[key] = _normalize_category(value)
+        elif key == "account":
+            data[key] = normalize_account(value)
+        elif key == "tags":
+            data[key] = normalize_tags(value)
+        elif key == "note":
+            data[key] = _normalize_text(value)
+        elif key == "attachment":
+            data[key] = _normalize_attachment(value)
+    data["updated_at"] = datetime.now().isoformat(timespec="seconds")
+
+    assignments = ", ".join("%s=?" % k for k in data)
+    with transaction() as c:
+        cur = c.execute("UPDATE ledger SET %s WHERE id=?" % assignments,
+                        list(data.values()) + [id_])
+        return cur.rowcount > 0
+
+
+def get_ledger(id_):
+    with conn() as c:
+        row = c.execute("SELECT * FROM ledger WHERE id=?", (id_,)).fetchone()
+    return dict(row) if row else None
+
+
+def _ledger_where(month=None, keyword=None, type_=None, category=None, tag=None):
+    """记账列表/统计共用的筛选条件（月份走 date 范围，命中 idx_ledger_date）。"""
+    where, args = [], []
     if month:
-        where.append("date LIKE ?")
-        args.append(month + "%")
+        start, end = _month_bounds(month)
+        where.append("date >= ? AND date < ?")
+        args += [start, end]
+    if type_:
+        where.append("type = ?")
+        args.append(_parse_type(type_))
+    if category:
+        where.append("category = ?")
+        args.append(_normalize_category(category))
     if keyword:
-        like = f"%{keyword}%"
-        where.append("(category LIKE ? OR note LIKE ? OR tags LIKE ?)")
-        args += [like, like, like]
+        like = "%%%s%%" % keyword
+        where.append("(category LIKE ? OR note LIKE ? OR tags LIKE ? OR account LIKE ?)")
+        args += [like, like, like, like]
+    if tag:
+        tag_text = normalize_tags(tag)
+        if tag_text:
+            # 标签以逗号分隔存储；去掉历史数据里可能存在的空格后再精确匹配
+            where.append("(',' || REPLACE(tags, ' ', '') || ',') LIKE ?")
+            args.append("%," + tag_text + ",%")
+    return where, args
+
+
+def list_ledger(month=None, keyword=None, type_=None, category=None,
+                tag=None, limit=None, offset=0):
+    """记录列表。
+
+    month: 'YYYY-MM' 只取该月（走 date 范围查询，2000 条量级切换月份 < 300 ms）；
+    keyword: 模糊匹配分类/备注/标签/账户；tag: 精确命中某个标签。
+    limit/offset: UI 首屏 100 条 +「加载更多」分页。
+    """
+    where, args = _ledger_where(month, keyword, type_, category, tag)
+
+    sql = "SELECT * FROM ledger"
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY date DESC, id DESC"
+    if limit:
+        sql += " LIMIT ? OFFSET ?"
+        args += [int(limit), max(0, int(offset or 0))]
     with conn() as c:
         rows = c.execute(sql, args).fetchall()
     return [dict(r) for r in rows]
 
 
-def delete_ledger(id_):
+def ledger_stats(month=None, keyword=None, category=None):
+    """当前筛选下的统计：{count, income, expense}（一条 SQL，避免列表二次遍历）。"""
+    where, args = _ledger_where(month, keyword, None, category, None)
+    sql = (
+        "SELECT COUNT(*) AS n, "
+        "COALESCE(SUM(CASE WHEN type='income' THEN amount ELSE 0 END), 0) AS income, "
+        "COALESCE(SUM(CASE WHEN type='expense' THEN amount ELSE 0 END), 0) AS expense "
+        "FROM ledger"
+    )
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    with conn() as c:
+        row = c.execute(sql, args).fetchone()
+    return {"count": row["n"], "income": row["income"], "expense": row["expense"]}
+
+
+def list_used_categories(month):
+    """该月出现过的分类名（含已删除分类），按金额降序；供筛选下拉使用。"""
+    start, end = _month_bounds(month)
+    with conn() as c:
+        rows = c.execute(
+            "SELECT category, SUM(amount) AS s FROM ledger "
+            "WHERE date >= ? AND date < ? AND category IS NOT NULL AND TRIM(category) <> '' "
+            "GROUP BY category ORDER BY s DESC, category",
+            (start, end)
+        ).fetchall()
+    return [r["category"] for r in rows]
+
+
+def count_ledger_by_category(name, type_=None):
+    """某分类名下的历史记录数（改名提示用；按 ledger.category 文本统计）。"""
+    name = _normalize_category(name)
+    if not name:
+        return 0
+    sql = "SELECT COUNT(*) AS n FROM ledger WHERE category=?"
+    args = [name]
+    if type_:
+        sql += " AND type=?"
+        args.append(_parse_type(type_))
+    with conn() as c:
+        return c.execute(sql, args).fetchone()["n"]
+
+
+def delete_ledger(id_, delete_file=False):
+    """删除记录，返回其附件相对路径（无则 None）。
+
+    delete_file=True 时一并删除凭证图片；默认保留文件（安全侧，可人工找回）。
+    """
     with transaction() as c:
         row = c.execute("SELECT attachment FROM ledger WHERE id=?", (id_,)).fetchone()
         c.execute("DELETE FROM ledger WHERE id=?", (id_,))
-    return row["attachment"] if row else None
+    rel = row["attachment"] if row else None
+    if rel and delete_file:
+        attachment_service.delete(rel, ATTACHMENTS_DIR)
+    return rel
+
+
+def attachment_path(rel):
+    """凭证相对路径 → 绝对路径（不存在返回 None），供 UI 显示缩略图/大图。"""
+    return attachment_service.resolve(rel, ATTACHMENTS_DIR)
 
 
 def month_summary(month):
     """返回该月 收入/支出/结余。"""
+    start, end = _month_bounds(month)
     with conn() as c:
         rows = c.execute(
-            "SELECT type, SUM(amount) AS s FROM ledger WHERE date LIKE ? GROUP BY type",
-            (month + "%",)
+            "SELECT type, SUM(amount) AS s FROM ledger "
+            "WHERE date >= ? AND date < ? GROUP BY type",
+            (start, end)
         ).fetchall()
     income = expense = 0.0
     for r in rows:
@@ -459,35 +754,141 @@ def month_summary(month):
     return {"income": income, "expense": expense, "balance": income - expense}
 
 
-def category_breakdown(month):
-    """该月按分类汇总（只有支出）。返回 [(category, sum), ...]"""
+def category_breakdown_with_counts(month, type_="expense"):
+    """该月按分类汇总（默认支出）：[{category, amount, count}]，金额降序。
+
+    比 category_breakdown() 多返回笔数，供 M2 占比图的 tooltip 使用；
+    保留旧函数返回 [(category, sum)] 的契约，避免破坏既有调用方。
+    """
+    start, end = _month_bounds(month)
     with conn() as c:
         rows = c.execute(
-            "SELECT category, SUM(amount) AS s FROM ledger "
-            "WHERE date LIKE ? AND type='expense' GROUP BY category ORDER BY s DESC",
-            (month + "%",)
+            "SELECT category, SUM(amount) AS s, COUNT(*) AS n FROM ledger "
+            "WHERE date >= ? AND date < ? AND type=? "
+            "GROUP BY category ORDER BY s DESC, category",
+            (start, end, _parse_type(type_))
         ).fetchall()
-    return [(r["category"] or "未分类", r["s"]) for r in rows]
+    return [{"category": r["category"] or "未分类",
+             "amount": r["s"] or 0.0,
+             "count": r["n"]} for r in rows]
 
 
-def list_categories(type_=None):
+def category_breakdown(month, type_="expense"):
+    """该月按分类汇总（默认支出）。返回 [(category, sum), ...]，金额降序。"""
+    return [(r["category"], r["amount"])
+            for r in category_breakdown_with_counts(month, type_)]
+
+
+def category_share(month, type_="expense"):
+    """分类占比数据：{"total": 合计, "items": [{category, amount, ratio}]}。
+
+    ratio 为占该类型总额的比例（0~1，超支场景不适用）；横向条形图直接用 ratio。
+    """
+    rows = category_breakdown(month, type_)
+    total = sum(amount for _name, amount in rows)
+    items = []
+    for name, amount in rows:
+        items.append({
+            "category": name,
+            "amount": amount,
+            "ratio": (amount / total) if total else 0.0,
+        })
+    return {"total": total, "items": items}
+
+
+def list_categories(type_=None, include_inactive=False):
+    """分类列表；默认只返回启用中的分类（软删除的不出现在下拉里）。"""
+    where, args = [], []
+    if type_:
+        where.append("type = ?")
+        args.append(_parse_type(type_))
+    if not include_inactive:
+        where.append("is_active = 1")
+    sql = "SELECT * FROM ledger_category"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY type, id"
     with conn() as c:
-        if type_:
-            rows = c.execute("SELECT * FROM ledger_category WHERE type=? ORDER BY id", (type_,)).fetchall()
-        else:
-            rows = c.execute("SELECT * FROM ledger_category ORDER BY type, id").fetchall()
+        rows = c.execute(sql, args).fetchall()
     return [dict(r) for r in rows]
 
 
 def add_category(name, type_):
+    """新增分类，返回 id。已存在同名同类型启用分类 → ValidationError；
+    同名分类此前被软删除 → 重新启用同一行（不产生重复）。"""
+    name = _normalize_category(name)
+    if not name:
+        raise ValidationError("分类名不能为空")
+    type_ = _parse_type(type_)
     with transaction() as c:
-        c.execute("INSERT OR IGNORE INTO ledger_category(name, type, is_default) VALUES (?,?,0)",
-                  (name, type_))
+        row = c.execute(
+            "SELECT id, is_active FROM ledger_category WHERE name=? AND type=?",
+            (name, type_)).fetchone()
+        if row:
+            if row["is_active"]:
+                raise ValidationError("分类已存在：%s" % name)
+            c.execute("UPDATE ledger_category SET is_active=1 WHERE id=?", (row["id"],))
+            return row["id"]
+        cur = c.execute(
+            "INSERT INTO ledger_category(name, type, is_default, is_active) VALUES (?,?,0,1)",
+            (name, type_))
+        return cur.lastrowid
+
+
+def rename_category(id_, name):
+    """重命名分类。历史记录保存的是分类名文本，因此旧记录仍显示原分类名。"""
+    name = _normalize_category(name)
+    if not name:
+        raise ValidationError("分类名不能为空")
+    with transaction() as c:
+        row = c.execute("SELECT id, name, type FROM ledger_category WHERE id=?",
+                        (id_,)).fetchone()
+        if not row:
+            return False
+        if row["name"] == name:
+            return True
+        dup = c.execute(
+            "SELECT id FROM ledger_category WHERE name=? AND type=? AND id<>?",
+            (name, row["type"], id_)).fetchone()
+        if dup:
+            raise ValidationError("同类型下已有同名分类：%s" % name)
+        c.execute("UPDATE ledger_category SET name=? WHERE id=?", (name, id_))
+        return True
 
 
 def delete_category(id_):
+    """软删除分类（is_active=0）。返回是否删掉了启用中的该分类。"""
     with transaction() as c:
-        c.execute("DELETE FROM ledger_category WHERE id=?", (id_,))
+        cur = c.execute(
+            "UPDATE ledger_category SET is_active=0 WHERE id=? AND is_active=1", (id_,))
+        return cur.rowcount > 0
+
+
+def list_accounts(limit=20):
+    """账户/支付方式自动补全数据：按使用次数降序，最近使用优先。"""
+    with conn() as c:
+        rows = c.execute(
+            "SELECT account, COUNT(*) AS n, MAX(date) AS last_used FROM ledger "
+            "WHERE account IS NOT NULL AND TRIM(account) <> '' "
+            "GROUP BY account ORDER BY n DESC, last_used DESC, account LIMIT ?",
+            (max(1, int(limit)),)
+        ).fetchall()
+    return [r["account"] for r in rows]
+
+
+def list_tags(limit=20):
+    """标签自动补全数据：按出现次数降序。"""
+    with conn() as c:
+        rows = c.execute(
+            "SELECT tags FROM ledger WHERE tags IS NOT NULL AND TRIM(tags) <> ''"
+        ).fetchall()
+    counter = Counter()
+    for r in rows:
+        for tag in (normalize_tags(r["tags"]) or "").split(","):
+            if tag:
+                counter[tag] += 1
+    ordered = sorted(counter.items(), key=lambda kv: (-kv[1], kv[0]))
+    return [tag for tag, _n in ordered[:max(1, int(limit))]]
 
 
 # ---------------------------------------------------------------
@@ -495,16 +896,43 @@ def delete_category(id_):
 # ---------------------------------------------------------------
 
 def get_budget(month):
+    _month_bounds(month)
     with conn() as c:
         row = c.execute("SELECT amount FROM ledger_budget WHERE month=?", (month,)).fetchone()
     return row["amount"] if row else None
 
 
 def set_budget(month, amount):
+    _month_bounds(month)
+    amount = parse_amount(amount)
     with transaction() as c:
         c.execute("INSERT INTO ledger_budget(month, amount) VALUES (?,?) "
                   "ON CONFLICT(month) DO UPDATE SET amount=excluded.amount",
                   (month, amount))
+
+
+def clear_budget(month):
+    _month_bounds(month)
+    with transaction() as c:
+        c.execute("DELETE FROM ledger_budget WHERE month=?", (month,))
+
+
+def budget_status(month):
+    """预算状态：{budget, spent, remaining, ratio, over}，未设预算时 budget/ratio 为 None。"""
+    budget = get_budget(month)
+    spent = month_summary(month)["expense"]
+    if not budget:
+        return {"month": month, "budget": None, "spent": spent,
+                "remaining": None, "ratio": None, "over": False}
+    return {
+        "month": month,
+        "budget": budget,
+        "spent": spent,
+        "remaining": round(budget - spent, 2),
+        "ratio": spent / budget,
+        "over": spent > budget,
+    }
+
 
 
 # ---------------------------------------------------------------
