@@ -9,7 +9,11 @@ main.py — MoneyBook 主入口
   4. 按设置加载悬浮文件中转小窗（主应用内组件）
 
 底部导航实现在 ui/nav.py；皮肤 token 见 ui/skin.py。
+M3：密码本自动锁（闲置 / 锁屏 / 休眠恢复）与复制后剪贴板清除在这里接线。
 """
+
+import asyncio
+import logging
 
 import flet as ft
 
@@ -17,10 +21,18 @@ import db
 import settings
 from pages import dashboard, ledger, inventory, bookmarks, secrets
 from filepanel import FilePanel
+from services import clipboard_guard
+from services.secrets_session import AutoLockMonitor
+from services.secrets_session import session as secrets_session
 from ui import components
 from ui import skin as skin_mod
 from ui.nav import DOCK_HEIGHT, Dock, tokens
 from utils import i18n
+
+logger = logging.getLogger("moneybook.main")
+
+# 自动锁轮询间隔（ADR-013 D-4 §5.1）
+AUTOLOCK_INTERVAL_SEC = 2.0
 
 # ---------------------------------------------------------------
 # 导航定义
@@ -42,6 +54,12 @@ PANEL_MAX_H = 460      # 工具箱面板高度上限
 def main(page: ft.Page):
     # ---- 初始化 DB ----
     db.init_db()
+
+    # ---- M3：剪贴板守卫（启动兜底 + 锁定/退出清空）----
+    guard = clipboard_guard.get_guard()
+    guard.recover_on_start()            # 上次强杀/断电遗留：只认 token，不猜内容
+    secrets_session().add_pre_lock_hook(
+        lambda reason: guard.check_and_clear(reason="lock", retries=1))
 
     page.title = "MoneyBook"
     page.padding = 0                       # 底栏要贴窗口四边，去掉 Page 默认 10px 边距
@@ -209,6 +227,8 @@ def main(page: ft.Page):
 
     # ---- Esc 关面板；窗口缩放 / 系统深浅色变化时同步 ----
     def on_key(e):
+        if active["key"] == "secrets":
+            secrets.touch(page)         # 键盘输入也算活动，避免误锁
         if e.key == "Escape" and quick.visible:
             set_panel(False)
 
@@ -257,6 +277,22 @@ def main(page: ft.Page):
     if settings.panel_enabled():
         panel = FilePanel(page)
         panel.show()
+
+    # ---- M3：自动锁轮询（闲置 / 锁屏 / 休眠恢复）----
+    monitor = AutoLockMonitor()
+
+    async def autolock_loop():
+        while True:
+            await asyncio.sleep(AUTOLOCK_INTERVAL_SEC)
+            try:
+                monitor.tick()
+            except Exception:               # 轮询异常不能拖垮主程序
+                logger.exception("自动锁轮询异常")
+
+    try:
+        page.run_task(autolock_loop)
+    except Exception:
+        logger.exception("自动锁轮询启动失败")
 
 
 if __name__ == "__main__":
