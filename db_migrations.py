@@ -17,8 +17,9 @@ import os
 import sqlite3
 
 # 当前程序支持的 schema 版本
-#   v1 = M0 之前的骨架库，v2 = M1 基建，v3 = 分类唯一约束修正，v4 = M2 分类软删除
-SCHEMA_VERSION = 4
+#   v1 = M0 之前的骨架库，v2 = M1 基建，v3 = 分类唯一约束修正，v4 = M2 分类软删除，
+#   v5 = M3 待办/归档四张新表 + 7 个索引（ADR-013 §2，只增不改既有表）
+SCHEMA_VERSION = 5
 
 # 学生向默认分类（收入/支出各有「其他」，共 14 条）
 DEFAULT_EXPENSE = ("餐饮", "交通", "购物", "文具", "娱乐", "学习", "话费", "日用", "其他")
@@ -32,6 +33,86 @@ COLUMN_UPGRADES = (
     ("secret", "enc_version", "INTEGER NOT NULL DEFAULT 1"),
     ("ledger_category", "is_active", "INTEGER NOT NULL DEFAULT 1"),
 )
+
+# v5 新表 DDL（ADR-013 §2.3）：只增表，不 ALTER 任何既有表。
+# 唯一来源：新库（db._create_all）与 v4→v5 迁移（_migrate_v4_to_v5）共用本常量，
+# 结构比对由 tests/test_m3_schema_v5.py 把关（ADR-013 §2.6 A4）。
+V5_TABLES = (
+    # 最小待办：仅供仪表盘与小部件，不扩成第五模块（无 sort / priority / item_id）
+    """
+    CREATE TABLE IF NOT EXISTS todo (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        text       TEXT    NOT NULL,
+        due_date   TEXT,                                  -- YYYY-MM-DD；NULL = 无到期日，排序排最后
+        done       INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0,1)),
+        created_at TEXT    NOT NULL,
+        done_at    TEXT                                   -- 勾选完成时刻；取消完成时清空
+    )
+    """,
+    # 收藏夹文件：与网页书签并列的独立记录，不带 bookmark_id 父外键
+    """
+    CREATE TABLE IF NOT EXISTS bookmark_file (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        title         TEXT,                               -- 展示名，缺省取 original_name
+        rel_path      TEXT    NOT NULL,                   -- 相对 attachments/ 的 POSIX 路径
+        original_name TEXT    NOT NULL,
+        size          INTEGER NOT NULL CHECK (size >= 0),
+        sha256        TEXT    NOT NULL,
+        mime          TEXT,
+        tags          TEXT,                               -- 逗号分隔，与 bookmark 同约定
+        created_at    TEXT    NOT NULL
+    )
+    """,
+    # 库存附件：一物多附件；删物品级联删记录，但磁盘文件不删（ADR-013 §2.3.4）
+    """
+    CREATE TABLE IF NOT EXISTS inventory_attachment (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        item_id       INTEGER NOT NULL,
+        rel_path      TEXT    NOT NULL,                   -- 相对 attachments/ 的 POSIX 路径
+        original_name TEXT    NOT NULL,
+        size          INTEGER NOT NULL CHECK (size >= 0),
+        sha256        TEXT    NOT NULL,
+        mime          TEXT,
+        created_at    TEXT    NOT NULL,
+        FOREIGN KEY (item_id) REFERENCES inventory(id) ON DELETE CASCADE
+    )
+    """,
+    # 归档日志：撤销与审计；是否「目标已删除」由展示时左连接判断，不设 state 列
+    """
+    CREATE TABLE IF NOT EXISTS archive_log (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind          TEXT    NOT NULL CHECK (kind IN ('bookmark_file','inventory_attachment')),
+        target_id     INTEGER,                            -- 对应 bookmark_file.id / inventory_attachment.id
+        batch_id      TEXT    NOT NULL,                   -- 同一次拖入的多文件共用一个 batch，支持整批撤销
+        source_path   TEXT,                               -- 仅用于展示「来源」，绝不参与还原或定位
+        rel_path      TEXT    NOT NULL,
+        original_name TEXT    NOT NULL,
+        size          INTEGER NOT NULL CHECK (size >= 0),
+        sha256        TEXT    NOT NULL,
+        mode          TEXT    NOT NULL DEFAULT 'copy' CHECK (mode IN ('copy','move')),
+        created_at    TEXT    NOT NULL,
+        undone_at     TEXT                                -- NULL = 未撤销
+    )
+    """,
+)
+
+V5_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_todo_open ON todo(done, due_date)",
+    "CREATE INDEX IF NOT EXISTS idx_bookmark_file_sha ON bookmark_file(sha256)",
+    "CREATE INDEX IF NOT EXISTS idx_bookmark_file_created ON bookmark_file(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_inv_att_item ON inventory_attachment(item_id)",
+    "CREATE INDEX IF NOT EXISTS idx_inv_att_sha ON inventory_attachment(sha256)",
+    "CREATE INDEX IF NOT EXISTS idx_archive_log_created ON archive_log(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_archive_log_active ON archive_log(undone_at, created_at)",
+)
+
+
+def create_v5_objects(conn):
+    """建 v5 的四张表与 7 个索引（IF NOT EXISTS，可重复执行）。"""
+    for sql in V5_TABLES:
+        conn.execute(sql)
+    for sql in V5_INDEXES:
+        conn.execute(sql)
 
 
 def _has_table(conn, name):
@@ -139,11 +220,21 @@ def _migrate_v3_to_v4(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS idx_ledger_account ON ledger(account)")
 
 
+def _migrate_v4_to_v5(conn):
+    """v4 → v5：只新增 todo / bookmark_file / inventory_attachment / archive_log 四张表 + 7 个索引。
+
+    只加不减：不 ALTER、不 DROP、不回填行，所以任何一步中断后重跑都安全；
+    也不碰文件系统（不 makedirs、不搬附件），目录由服务层在首次写入时创建。
+    """
+    create_v5_objects(conn)
+
+
 # 有序注册表：每次升级在末尾追加 (版本号, 函数)
 MIGRATIONS = (
     (2, _migrate_v1_to_v2),
     (3, _migrate_v2_to_v3),
     (4, _migrate_v3_to_v4),
+    (5, _migrate_v4_to_v5),
 )
 
 

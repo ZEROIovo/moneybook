@@ -164,7 +164,7 @@ class MigrationV4Tests(unittest.TestCase):
 
             db.init_db()
 
-            self.assertEqual(user_version(db.DB_PATH), 4)
+            self.assertEqual(user_version(db.DB_PATH), db_migrations.SCHEMA_VERSION)
             self.assertIn("is_active", table_columns(db.DB_PATH, "ledger_category"))
             self.assertIn("idx_ledger_account", indexes(db.DB_PATH))
             with db.conn() as c:
@@ -191,12 +191,12 @@ class MigrationV4Tests(unittest.TestCase):
                     "SELECT type, name, COALESCE(sql,'') FROM sqlite_master "
                     "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name").fetchall()
             self.assertEqual([tuple(r) for r in after], [tuple(r) for r in before])
-            self.assertEqual(user_version(db.DB_PATH), 4)
+            self.assertEqual(user_version(db.DB_PATH), db_migrations.SCHEMA_VERSION)
 
     def test_new_database_is_v4_with_active_categories(self):
         with Sandbox():
             db.init_db()
-            self.assertEqual(user_version(db.DB_PATH), 4)
+            self.assertEqual(user_version(db.DB_PATH), db_migrations.SCHEMA_VERSION)
             self.assertEqual(table_columns(db.DB_PATH, "ledger_category") >= {"is_active"}, True)
             cats = db.list_categories()
             self.assertEqual(len(cats), 14)

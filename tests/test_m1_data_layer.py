@@ -310,6 +310,8 @@ class MigrationTests(unittest.TestCase):
             finally:
                 conn.close()
             expected = set(LEGACY_TABLES) | {"panel_target"}
+            # v5（ADR-013 §2）只新增四张表，不 ALTER 既有表
+            expected |= {"todo", "bookmark_file", "inventory_attachment", "archive_log"}
             self.assertEqual(tables, expected)
             self.assertEqual((expense, income), (9, 5))  # 收支各一个「其他」，共 14 条
 
