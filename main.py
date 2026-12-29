@@ -11,12 +11,17 @@ main.py — MoneyBook 主入口
 底部导航实现在 ui/nav.py；皮肤 token 见 ui/skin.py。
 """
 
+import asyncio
+import queue
+
 import flet as ft
 
 import db
 import settings
 from pages import dashboard, ledger, inventory, bookmarks, secrets
 from filepanel import FilePanel
+from panels.hotkey_core import CANDIDATE_HOTKEYS
+from services import panel_control, quick_entry_service
 from ui import components
 from ui import skin as skin_mod
 from ui.nav import DOCK_HEIGHT, Dock, tokens
@@ -68,6 +73,13 @@ def main(page: ft.Page):
     # 悬浮小窗实例（可空）
     panel = None
 
+    # ---- M3：全局热键快速记账（宿主进程事件经队列回到 Flet 主线程）----
+    quick_entry_events = queue.Queue()
+    quick_host = panel_control.PanelHostControl(
+        on_event=lambda msg: quick_entry_events.put(("event", msg)),
+        on_status=lambda msg: quick_entry_events.put(("status", msg)),
+    )
+
     # ---- 页面缓存：已建页面复用，切回时走 on_show 刷新 ----
     cache = {}
     active = {"key": None}
@@ -118,6 +130,165 @@ def main(page: ft.Page):
         switch(key)
         set_panel(False)
 
+    # ---- M3：全局热键快速记账 ----
+    def host_theme_mode():
+        return "light" if page.theme_mode == ft.ThemeMode.LIGHT else "dark"
+
+    def refresh_tool_panel():
+        if quick.visible:
+            quick.content = panel_body()
+            page.update()
+
+    async def start_quick_host():
+        result = await asyncio.to_thread(quick_host.start, settings.quick_hotkey())
+        if not result.get("ok"):
+            settings.set_quick_entry_enabled(False)
+            components.toast(
+                page, "快速记账未开启：%s" % (result.get("error") or "宿主不可用"),
+                kind="error")
+        else:
+            quick_host.send({"type": "set_theme", "mode": host_theme_mode()})
+        refresh_tool_panel()
+
+    async def stop_quick_host():
+        await asyncio.to_thread(quick_host.stop)
+        refresh_tool_panel()
+
+    def toggle_quick_entry(e=None):
+        on = not settings.quick_entry_enabled()
+        settings.set_quick_entry_enabled(on)
+        refresh_tool_panel()
+        page.run_task(start_quick_host if on else stop_quick_host)
+
+    def handle_quick_event(msg):
+        """宿主事件（已回到 Flet 主线程）。"""
+        typ = msg.get("type")
+        if typ == "quick_entry_submit":
+            text = msg.get("text") or ""
+            result = quick_entry_service.submit(text)
+            quick_host.send({
+                "type": "entry_result",
+                "ok": bool(result.get("ok")),
+                "error": result.get("error"),
+                "text": text,
+            })
+            if result.get("ok"):
+                components.toast(page, result.get("message") or "已记账")
+                for key, mod in (("ledger", ledger), ("dashboard", dashboard)):
+                    if key in cache and hasattr(mod, "on_show"):
+                        mod.on_show(page)
+                quick_host.push_context()
+            else:
+                components.toast(page, result.get("error") or "没记上，请重试",
+                                 kind="error")
+        elif typ == "hotkey_conflict":
+            components.toast(
+                page, "快速记账热键不可用：%s" % (msg.get("error") or "被占用"),
+                kind="error")
+            refresh_tool_panel()
+        elif typ == "host_ready":
+            if msg.get("hotkey_conflict"):
+                components.toast(
+                    page, "快速记账热键不可用：%s"
+                    % (msg.get("hotkey_error") or "被其他程序占用"), kind="error")
+            refresh_tool_panel()
+
+    def handle_quick_status(msg):
+        typ = msg.get("type")
+        if typ == "host_unavailable":
+            settings.set_quick_entry_enabled(False)
+            components.toast(page, msg.get("message") or "宿主不可用", kind="error")
+            refresh_tool_panel()
+        elif typ == "host_disconnected":
+            components.toast(page, "快速记账宿主已断开，可在工具箱重新开启",
+                             kind="error")
+
+    async def quick_entry_loop():
+        while True:
+            kind, msg = await asyncio.to_thread(quick_entry_events.get)
+            try:
+                if kind == "event":
+                    handle_quick_event(msg)
+                else:
+                    handle_quick_status(msg)
+            except Exception:
+                pass
+
+    def open_hotkey_dialog(e=None):
+        t = tokens(page)
+        current = settings.quick_hotkey()
+        options = list(CANDIDATE_HOTKEYS)
+        if current not in options:
+            options.insert(0, current)
+        radio = ft.RadioGroup(
+            value=current,
+            content=ft.Column(
+                [ft.Radio(value=v, label=v) for v in options], spacing=0))
+        status = ft.Text("只在应用内改键；被占用只提示，不抢占其他程序。",
+                         size=11, color=t["off"])
+
+        def close_dialog():
+            dlg.open = False
+            page.update()
+
+        async def test_key():
+            if not quick_host.running:
+                status.value = "请先开启「全局快速记账」"
+                status.color = t["off"]
+                page.update()
+                return
+            status.value = "测试中…"
+            status.color = t["off"]
+            page.update()
+            result = await asyncio.to_thread(quick_host.test_hotkey, radio.value)
+            if result.get("ok"):
+                status.value = "可用：%s" % radio.value
+                status.color = skin.accent
+            else:
+                status.value = result.get("error") or "该组合不可用"
+                status.color = skin.danger
+            page.update()
+
+        async def save_key():
+            if not quick_host.running:
+                settings.set_quick_hotkey(radio.value)
+                components.toast(page, "已保存，开启快速记账后生效")
+                close_dialog()
+                refresh_tool_panel()
+                return
+            result = await asyncio.to_thread(quick_host.set_hotkey, radio.value)
+            if result.get("ok"):
+                settings.set_quick_hotkey(radio.value)
+                components.toast(page, "热键已改为 %s" % radio.value)
+                close_dialog()
+                refresh_tool_panel()
+            else:
+                # 宿主已回滚旧键；设置里也保持旧值
+                status.value = result.get("error") or "改键失败，旧键仍生效"
+                status.color = skin.danger
+                page.update()
+
+        dlg = ft.AlertDialog(
+            modal=True, bgcolor=skin.dialog,
+            shape=ft.RoundedRectangleBorder(radius=20),
+            title=ft.Text("快速记账热键", size=16, weight=ft.FontWeight.W_600,
+                          color=skin.text),
+            content=ft.Container(
+                width=320,
+                content=ft.Column([
+                    ft.Text("按 %s 弹出输入条；输入「午饭 15 现金」回车即记账。"
+                            % current,
+                            size=12, color=skin.text2),
+                    radio, status,
+                ], spacing=10, tight=True)),
+            actions=[
+                ft.TextButton("测试", on_click=lambda e: page.run_task(test_key)),
+                ft.TextButton("取消", on_click=lambda e: close_dialog()),
+                ft.TextButton("保存", on_click=lambda e: page.run_task(save_key)),
+            ],
+        )
+        page.open(dlg)
+
     def panel_body():
         """每次打开重算，避免「小窗开/关」「主题」显示过期值。"""
         t = tokens(page)
@@ -162,6 +333,11 @@ def main(page: ft.Page):
             row(ft.icons.PICTURE_IN_PICTURE_OUTLINED, "悬浮文件中转小窗",
                 "开" if settings.panel_enabled() else "关",
                 on_click=lambda e: toggle_panel()),
+            row(ft.icons.KEYBOARD_ALT_OUTLINED, "全局快速记账",
+                "开" if settings.quick_entry_enabled() else "关",
+                on_click=lambda e: toggle_quick_entry()),
+            row(ft.icons.KEYBOARD_OUTLINED, "快速记账热键",
+                settings.quick_hotkey(), on_click=lambda e: open_hotkey_dialog()),
             row(ft.icons.WB_SUNNY_OUTLINED, "主题", theme_text),
             row(ft.icons.TRANSLATE, "语言", lang_text),
             row(ft.icons.STORAGE_OUTLINED, "整库备份", "导出 / 还原"),
@@ -225,11 +401,14 @@ def main(page: ft.Page):
             quick.bgcolor = t["panel"]
             quick.border = ft.border.all(1, t["panel_line"])
             quick.content = panel_body()
+        if quick_host.running:
+            quick_host.send({"type": "set_theme", "mode": host_theme_mode()})
         page.update()
 
     page.on_keyboard_event = on_key
     page.on_resize = on_resize
     page.on_platform_brightness_change = on_brightness
+    page.on_close = lambda e: quick_host.stop()
 
     # ---- M2 背景：底色 + 可选背景图 + 上下渐变遮罩 ----
     backdrop = ft.Container(
@@ -252,6 +431,11 @@ def main(page: ft.Page):
 
     # ---- 默认页 ----
     switch(NAV_ITEMS[0][0])
+
+    # ---- M3：宿主事件轮询 + 按设置启动快速记账 ----
+    page.run_task(quick_entry_loop)
+    if settings.quick_entry_enabled():
+        page.run_task(start_quick_host)
 
     # ---- 若设置里小窗已开启，加载小窗（随主应用启动）----
     if settings.panel_enabled():
