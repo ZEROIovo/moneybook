@@ -317,7 +317,7 @@ class QuickEntryWindow(QWidget):
             else:
                 error = ""
             self.secondary.setText(
-                "Enter 记账 · Esc 取消 · Tab 改分类" if not error else error)
+                "Enter 记账 · Esc 取消" if not error else error)
             self.secondary.setStyleSheet(
                 "QLabel { color: %s; }" % self.colors["text3"])
             self.secondary.show()
