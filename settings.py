@@ -12,9 +12,18 @@ settings.py — MoneyBook 设置管理
   autostart        开机自启：0 / 1
   totp_enabled     密码本 TOTP 开关（预留）
   last_unlock      上次解锁时间戳
+  ui_skin          M2 皮肤：cutout / solid / paper（默认 cutout）
+  ui_breakdown_chart  分类占比图：pie / bar（默认 pie，两页共用）
+  ui_chart_palette 用户自定义图表配色（JSON：7 个分类色 + 其他；空 = 跟随皮肤）
 """
 
+import json
+import logging
+import re
+
 from db import get_setting, set_setting
+
+logger = logging.getLogger("moneybook.settings")
 
 # 默认值表
 DEFAULTS = {
@@ -25,6 +34,9 @@ DEFAULTS = {
     "panel_y": "-1",
     "autostart": "0",
     "pin_window": "1",
+    "ui_skin": "cutout",
+    "ui_breakdown_chart": "pie",
+    "ui_chart_palette": "",
 }
 
 
@@ -119,3 +131,91 @@ def panel_pos():
 def set_panel_pos(x, y):
     set_int("panel_x", x)
     set_int("panel_y", y)
+
+
+# ---------------------------------------------------------------
+# M2 UI：皮肤与图表偏好（不建表，沿用 setting KV）
+# ---------------------------------------------------------------
+
+SKINS = ("cutout", "solid", "paper")
+CHART_MODES = ("pie", "bar")
+
+
+def ui_skin():
+    """当前皮肤名；未知值由 ui.skin.current() 回退，这里只读原始值。"""
+    return get("ui_skin", "cutout")
+
+
+def set_ui_skin(key):
+    set_("ui_skin", key)
+
+
+def breakdown_chart():
+    """分类占比图偏好：pie / bar；非法值回退 pie。"""
+    value = get("ui_breakdown_chart", "pie")
+    return value if value in CHART_MODES else "pie"
+
+
+def set_breakdown_chart(mode):
+    set_("ui_breakdown_chart", "pie" if mode not in CHART_MODES else mode)
+
+
+# ---------------------------------------------------------------
+# M2 UI：自定义图表配色（7 个分类色 + 「其他」）
+# ---------------------------------------------------------------
+
+CHART_SLOT_COUNT = 7
+_COLOR_RE = re.compile(r"^#[0-9A-F]{6}$")
+
+
+def normalize_color(value):
+    """把用户输入规范成 #RRGGBB；非法返回 None。"""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text.startswith("#"):
+        text = "#" + text
+    text = text.upper()
+    return text if _COLOR_RE.match(text) else None
+
+
+def chart_palette():
+    """读取自定义配色；未设置或损坏时返回 None（由皮肤默认色兜底）。"""
+    raw = get("ui_chart_palette", "")
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        logger.warning("自定义配色不是合法 JSON，回退皮肤默认色")
+        return None
+    if not isinstance(data, dict):
+        logger.warning("自定义配色结构异常，回退皮肤默认色")
+        return None
+    raw_colors = data.get("colors")
+    if not isinstance(raw_colors, list) or len(raw_colors) != CHART_SLOT_COUNT:
+        logger.warning("自定义配色缺少 7 个分类色，回退皮肤默认色")
+        return None
+    colors = [normalize_color(c) for c in raw_colors]
+    other = normalize_color(data.get("other"))
+    if any(c is None for c in colors) or other is None:
+        logger.warning("自定义配色含非法色值，回退皮肤默认色")
+        return None
+    return {"colors": colors, "other": other}
+
+
+def set_chart_palette(colors, other):
+    """保存 8 个色值；格式不合法抛 ValueError（消息可直接展示）。"""
+    if not isinstance(colors, (list, tuple)) or len(colors) != CHART_SLOT_COUNT:
+        raise ValueError("需要 %d 个分类颜色" % CHART_SLOT_COUNT)
+    normalized = [normalize_color(c) for c in colors]
+    normalized_other = normalize_color(other)
+    if any(c is None for c in normalized) or normalized_other is None:
+        raise ValueError("颜色格式应为 #RRGGBB")
+    set_("ui_chart_palette", json.dumps(
+        {"colors": normalized, "other": normalized_other}, ensure_ascii=False))
+
+
+def reset_chart_palette():
+    """清除自定义配色，恢复当前皮肤默认色。"""
+    set_("ui_chart_palette", "")

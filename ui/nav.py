@@ -49,12 +49,14 @@ def tokens(page: ft.Page) -> dict:
 class Dock:
     """底部导航：启动按钮 + 5 个 Tab + 右侧工具位。"""
 
-    def __init__(self, page, items, on_select, on_toggle_panel, on_open_panel):
+    def __init__(self, page, items, on_select, on_toggle_panel, on_open_panel,
+                 extra=None):
         self.page = page
         self.items = items                     # NAV_ITEMS 原样传入，契约不变
         self.on_select = on_select
         self.on_toggle_panel = on_toggle_panel
         self.on_open_panel = on_open_panel
+        self.extra = extra                     # 右侧追加控件（如「＋ 记一笔」）
         self.selected = items[0][0]
         self._pills = {}                       # key -> (box, icon, text, indicator)
         self._panel_open = False
@@ -125,15 +127,20 @@ class Dock:
             ft.IconButton(ft.icons.TUNE_ROUNDED, icon_size=19, icon_color=t["off"],
                           tooltip="工具箱", on_click=lambda e: self.on_open_panel()),
         ]
+        row_children = (
+            [self._launcher(t)]
+            + [self._pill(k, lbl, ic, t) for k, lbl, ic, _ in self.items]
+            + [ft.Container(expand=True)]
+            + ([self.extra] if self.extra is not None else [])
+            + [ft.Row(self._tools, spacing=2, tight=True)]
+        )
         return ft.Container(
             height=DOCK_HEIGHT,
             bgcolor=t["bar"],
             border=ft.border.only(top=ft.BorderSide(1, t["bar_line"])),
             padding=ft.padding.symmetric(horizontal=12),
             content=ft.Row(
-                [self._launcher(t)]
-                + [self._pill(k, lbl, ic, t) for k, lbl, ic, _ in self.items]
-                + [ft.Container(expand=True), ft.Row(self._tools, spacing=2, tight=True)],
+                row_children,
                 spacing=6,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
             ),

@@ -3,9 +3,12 @@ main.py — MoneyBook 主入口
 
 职责：
   1. 初始化数据库（首次运行自动建表 + 写入学生向默认分类）
-  2. 启动 Flet 主窗口：底部导航（仪表盘 / 记账 / 库存 / 收藏夹 / 密码本）
-     + 四宫格启动按钮 → 快捷面板
-  3. 按设置决定是否加载悬浮文件中转小窗（主应用内组件）
+  2. 应用外壳：M2 皮肤/背景 + 底部导航（5 个 Tab + 工具箱面板）
+     + 金色「＋ 记一笔」快捷入口
+  3. 页面缓存 + on_show 刷新；NAV_ITEMS 注册契约不变
+  4. 按设置加载悬浮文件中转小窗（主应用内组件）
+
+底部导航实现在 ui/nav.py；皮肤 token 见 ui/skin.py。
 """
 
 import flet as ft
@@ -14,7 +17,10 @@ import db
 import settings
 from pages import dashboard, ledger, inventory, bookmarks, secrets
 from filepanel import FilePanel
+from ui import components
+from ui import skin as skin_mod
 from ui.nav import DOCK_HEIGHT, Dock, tokens
+from utils import i18n
 
 # ---------------------------------------------------------------
 # 导航定义
@@ -39,27 +45,58 @@ def main(page: ft.Page):
 
     page.title = "MoneyBook"
     page.padding = 0                       # 底栏要贴窗口四边，去掉 Page 默认 10px 边距
+    page.spacing = 0
     page.window.width = 1080
     page.window.height = 720
     page.window.min_width = 900
     page.window.min_height = 600
-    page.theme_mode = ft.ThemeMode.SYSTEM
 
-    # ---- 内容区（页面注入点，pages/* 不变）----
-    content = ft.Container(expand=True, padding=24)
+    # ---- M2 皮肤：主题模式、窗口底色、Material 基色 ----
+    skin = skin_mod.current()
+    skin_mod.apply(page, skin)
+    try:
+        page._mb_skin = skin                # 供页面复用同一套 token
+    except Exception:
+        pass
+
+    # ---- 内容区（页面注入点，pages/* 契约不变）----
+    content = ft.Container(
+        expand=True, bgcolor=ft.colors.TRANSPARENT,
+        padding=ft.padding.only(left=32, right=32, top=24, bottom=0),
+    )
 
     # 悬浮小窗实例（可空）
     panel = None
 
+    # ---- 页面缓存：已建页面复用，切回时走 on_show 刷新 ----
+    cache = {}
+    active = {"key": None}
+
     # ---- 切换页面 ----
-    def switch(key):
+    def switch(key, focus=False):
         mod = dict((k, m) for k, _, _, m in NAV_ITEMS).get(key)
-        content.content = (
-            mod.build(page) if mod and hasattr(mod, "build") else ft.Text("模块开发中…")
-        )
+        if not mod or not hasattr(mod, "build"):
+            content.content = ft.Text("模块开发中…", color=tokens(page)["on"])
+            page.update()
+            return
+        if key not in cache:
+            cache[key] = mod.build(page)
+        content.content = cache[key]
+        active["key"] = key
         dock.selected = key
         dock.refresh()                      # 重算 5 个 Tab 的胶囊 / 文字图标 / 黄条
         page.update()
+        if hasattr(mod, "on_show"):
+            mod.on_show(page)
+        if focus and hasattr(mod, "focus_amount"):
+            mod.focus_amount(page)
+
+    # ---- 底栏「＋ 记一笔」：切到记账页并聚焦金额 ----
+    def quick_add(e=None):
+        if active["key"] != "ledger":
+            switch("ledger")
+        if hasattr(ledger, "focus_amount"):
+            ledger.focus_amount(page)
 
     # ---- 悬浮小窗开关 ----
     def toggle_panel(e=None):
@@ -162,10 +199,13 @@ def main(page: ft.Page):
         on_click=lambda e: set_panel(False),
     )
 
-    # ---- 底部导航 ----
+    # ---- 底部导航（右侧追加 M2 金色「＋ 记一笔」）----
     dock = Dock(page, NAV_ITEMS, switch,
                 on_toggle_panel=lambda: toggle_panel(),
-                on_open_panel=lambda: set_panel(not quick.visible))
+                on_open_panel=lambda: set_panel(not quick.visible),
+                extra=components.gold_pill(
+                    skin, i18n.t("shell.quick_add", "＋ 记一笔"),
+                    lambda e: quick_add()))
 
     # ---- Esc 关面板；窗口缩放 / 系统深浅色变化时同步 ----
     def on_key(e):
@@ -191,10 +231,24 @@ def main(page: ft.Page):
     page.on_resize = on_resize
     page.on_platform_brightness_change = on_brightness
 
-    page.add(ft.Column([
-        ft.Stack([content, scrim, quick], expand=True),
-        dock.bar,
-    ], spacing=0, expand=True))
+    # ---- M2 背景：底色 + 可选背景图 + 上下渐变遮罩 ----
+    backdrop = ft.Container(
+        expand=True,
+        gradient=ft.LinearGradient(
+            begin=ft.alignment.top_center, end=ft.alignment.bottom_center,
+            colors=[skin.overlay_top, skin.overlay_bottom]))
+
+    page.add(ft.Container(
+        expand=True, bgcolor=skin.bg_base,
+        image_src=skin_mod.background_image(skin), image_fit=ft.ImageFit.COVER,
+        content=ft.Stack([
+            backdrop,
+            ft.Column([
+                ft.Stack([content, scrim, quick], expand=True),
+                dock.bar,
+            ], spacing=0, expand=True),
+        ], expand=True, fit=ft.StackFit.EXPAND),
+    ))
 
     # ---- 默认页 ----
     switch(NAV_ITEMS[0][0])
