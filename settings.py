@@ -15,13 +15,16 @@ settings.py — MoneyBook 设置管理
   ui_skin          M2 皮肤：cutout / solid / paper（默认 cutout）
   ui_breakdown_chart  分类占比图：pie / bar（默认 pie，两页共用）
   ui_chart_palette 用户自定义图表配色（JSON：7 个分类色 + 其他；空 = 跟随皮肤）
+  rhythm_enabled   仪表盘生活费节奏条开关（默认 1，需求 v1.3 §12.3）
+  rhythm_basis     节奏条「本月剩余」口径：auto / budget / balance（默认 auto）
+  rhythm_show_formula  是否显示「剩余 ÷ 天数」小字（默认 1）
 """
 
 import json
 import logging
 import re
 
-from db import get_setting, set_setting
+from db import RHYTHM_BASES, get_setting, set_setting
 
 logger = logging.getLogger("moneybook.settings")
 
@@ -37,6 +40,9 @@ DEFAULTS = {
     "ui_skin": "cutout",
     "ui_breakdown_chart": "pie",
     "ui_chart_palette": "",
+    "rhythm_enabled": "1",
+    "rhythm_basis": "auto",
+    "rhythm_show_formula": "1",
 }
 
 
@@ -158,6 +164,36 @@ def breakdown_chart():
 
 def set_breakdown_chart(mode):
     set_("ui_breakdown_chart", "pie" if mode not in CHART_MODES else mode)
+
+
+# ---------------------------------------------------------------
+# v1.3 §12.3：仪表盘生活费节奏条（设置项，不建表）
+# ---------------------------------------------------------------
+
+def rhythm_enabled() -> bool:
+    return get_bool("rhythm_enabled", True)
+
+
+def set_rhythm_enabled(value: bool):
+    set_bool("rhythm_enabled", value)
+
+
+def rhythm_basis() -> str:
+    """「本月剩余」口径：auto / budget / balance；非法值回退 auto。"""
+    value = get("rhythm_basis", "auto")
+    return value if value in RHYTHM_BASES else "auto"
+
+
+def set_rhythm_basis(value):
+    set_("rhythm_basis", value if value in RHYTHM_BASES else "auto")
+
+
+def rhythm_show_formula() -> bool:
+    return get_bool("rhythm_show_formula", True)
+
+
+def set_rhythm_show_formula(value: bool):
+    set_bool("rhythm_show_formula", value)
 
 
 # ---------------------------------------------------------------

@@ -16,6 +16,7 @@ db.py — MoneyBook 数据库层（SQLite）
   - 凭证图片只存「相对路径」，图片文件放数据目录 attachments/
 """
 
+import calendar
 import logging
 import math
 import os
@@ -933,6 +934,63 @@ def budget_status(month):
         "over": spent > budget,
     }
 
+
+# ---------------------------------------------------------------
+# 生活费节奏条（需求 v1.3 §12.3）
+# ---------------------------------------------------------------
+
+RHYTHM_BASES = ("auto", "budget", "balance")
+
+
+def count_ledger_after(month, day):
+    """该月中日期晚于 day 的记账笔数（供节奏条「含未来日期记录」提示）。"""
+    _start, end = _month_bounds(month)
+    after = day.isoformat() if hasattr(day, "isoformat") else str(day)
+    with conn() as c:
+        row = c.execute(
+            "SELECT COUNT(*) AS n FROM ledger WHERE date > ? AND date < ?",
+            (after, end)
+        ).fetchone()
+    return int(row["n"] or 0)
+
+
+def rhythm_status(today=None, basis="auto"):
+    """生活费节奏条：本月剩余 ÷ 剩余天数（含今天）。
+
+    口径（需求 R-1 A）：
+      - auto：本月预算 > 0 → 剩余 = 预算 − 本月支出；否则 → 剩余 = 本月收入 − 本月支出；
+      - budget：同上；未设预算 / 预算为 0 时回退余额，返回的 basis 如实回报 balance；
+      - balance：剩余 = 本月收入 − 本月支出（忽略预算）。
+
+    支出沿用 month_summary 口径（含未来日期记录）；月份与剩余天数按 today 所在月现算，
+    跨天 / 跨月由调用方重新读取，不缓存。超支时 remaining 为负、daily 按 0 计。
+    文案与颜色由 ui.components.rhythm_view() 映射。
+    """
+    today = today or date.today()
+    if basis not in RHYTHM_BASES:
+        basis = "auto"
+    month = "%04d-%02d" % (today.year, today.month)
+    summary = month_summary(month)
+    budget = get_budget(month)
+    has_budget = bool(budget) and float(budget) > 0
+    use_budget = has_budget and basis != "balance"
+    income = float(summary["income"] or 0)
+    spent = float(summary["expense"] or 0)
+    remaining = round((float(budget) - spent) if use_budget else (income - spent), 2)
+    days = calendar.monthrange(today.year, today.month)[1] - today.day + 1
+    return {
+        "month": month,
+        "basis": "budget" if use_budget else "balance",
+        "has_budget": has_budget,
+        "budget": float(budget) if has_budget else None,
+        "income": round(income, 2),
+        "spent": round(spent, 2),
+        "remaining": remaining,
+        "days": days,
+        "daily": round(max(remaining, 0.0) / days, 2),
+        "over": remaining < 0,
+        "future": count_ledger_after(month, today) > 0,
+    }
 
 
 # ---------------------------------------------------------------
