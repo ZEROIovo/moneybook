@@ -15,6 +15,9 @@ settings.py — MoneyBook 设置管理
   ui_skin          M2 皮肤：cutout / solid / paper（默认 cutout）
   ui_breakdown_chart  分类占比图：pie / bar（默认 pie，两页共用）
   ui_chart_palette 用户自定义图表配色（JSON：7 个分类色 + 其他；空 = 跟随皮肤）
+  quick_entry_enabled 全局热键快速记账开关：0 / 1（默认 0）
+  quick_hotkey     快速记账热键（默认 Ctrl+Alt+M）
+  quick_entry_last_category / quick_entry_last_account 上次提交的分类/账户
 """
 
 import json
@@ -37,6 +40,10 @@ DEFAULTS = {
     "ui_skin": "cutout",
     "ui_breakdown_chart": "pie",
     "ui_chart_palette": "",
+    "quick_entry_enabled": "0",
+    "quick_hotkey": "Ctrl+Alt+M",
+    "quick_entry_last_category": "",
+    "quick_entry_last_account": "",
 }
 
 
@@ -219,3 +226,39 @@ def set_chart_palette(colors, other):
 def reset_chart_palette():
     """清除自定义配色，恢复当前皮肤默认色。"""
     set_("ui_chart_palette", "")
+
+
+# ---------------------------------------------------------------
+# M3：全局热键快速记账（设置键，不建表；ADR-013 §6.1）
+# ---------------------------------------------------------------
+
+def quick_entry_enabled():
+    return get_bool("quick_entry_enabled", False)
+
+
+def set_quick_entry_enabled(v: bool):
+    set_bool("quick_entry_enabled", v)
+
+
+def quick_hotkey():
+    return get("quick_hotkey", "Ctrl+Alt+M")
+
+
+def set_quick_hotkey(value):
+    set_("quick_hotkey", value)
+
+
+def quick_entry_last_category():
+    return get("quick_entry_last_category", "")
+
+
+def set_quick_entry_last_category(value):
+    set_("quick_entry_last_category", str(value or ""))
+
+
+def quick_entry_last_account():
+    return get("quick_entry_last_account", "")
+
+
+def set_quick_entry_last_account(value):
+    set_("quick_entry_last_account", str(value or ""))

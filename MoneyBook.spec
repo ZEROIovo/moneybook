@@ -29,8 +29,8 @@ PANELS_NAME = "MoneyBookPanels"
 
 # 主程序入口（Flet）
 MAIN_SCRIPT = os.path.join(ROOT, "main.py")
-# 小窗宿主入口：M0 用探针占位；M6 改为 os.path.join(ROOT, "panels", "host.py")
-PANELS_SCRIPT = os.path.join(ROOT, "scripts", "probes", "probe_pyside6_floating_card.py")
+# 小窗/热键宿主入口（PySide6，零 DB 依赖；ADR-013 §9.1）
+PANELS_SCRIPT = os.path.join(ROOT, "panels", "host.py")
 
 # —— 许可与声明（LGPLv3 / Apache-2.0 / PSF）——
 LICENSE_DATAS = [(os.path.join(ROOT, "THIRD_PARTY_NOTICES"), ".")]
@@ -132,6 +132,10 @@ a_main = Analysis(
         "utils.export",
         "utils.i18n",
         "ui.nav",
+        "services.panel_control",
+        "services.quick_entry_service",
+        "services.ipc",
+        "panels.hotkey_core",
     ],
     hookspath=[],
     hooksconfig={},
