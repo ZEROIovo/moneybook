@@ -330,6 +330,10 @@ def _create_all(c):
     )
     """)
 
+    # ---------- 10–13. v5 新表（todo / bookmark_file / inventory_attachment / archive_log）
+    # DDL 与 _migrate_v4_to_v5 共用 db_migrations 里的同一份常量，防止新库与迁移库结构漂移
+    db_migrations.create_v5_objects(c)
+
 
 def _run_migrations():
     """版本迁移（独立连接、显式事务；补列/快照/回滚由 db_migrations 负责）。"""
