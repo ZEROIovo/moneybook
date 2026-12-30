@@ -87,7 +87,13 @@ pyinstaller -F -w -n MoneyBook main.py
 - 加密算法：**AES-256-GCM**，密钥派生 **PBKDF2-HMAC-SHA256，200,000 次迭代**
 - 每条密文自带 salt / nonce，格式为 `base64(salt||nonce||ciphertext||tag)`，可独立解密
 - **主密码本身不落盘**，只保存一个校验器（verifier）：启动时输入主密码，通过校验才解锁
-- 闲置 **5 分钟自动锁定**（`pages/secrets.py` 中的 `AUTO_LOCK_SEC = 5*60`）
+- 闲置 **5 分钟自动锁定**（阈值 `setting.secret_auto_lock_sec`，可在 30–3600 秒之间调；**系统锁屏、休眠/挂起恢复**也会立即锁定）
+- 密码默认遮罩 `••••••`：点「查看」后明文只显示 10 秒（5/10/30 可调）并倒计时，再点一次立即回遮
+- 复制密码后 **30 秒（可调）条件清空剪贴板**：只有剪贴板内容仍是我们写入的那份才清
+  - 自定义剪贴板格式 `MoneyBook.SecretToken` + 内存文本指纹双重证据；用户换过内容（文本不同 / 图片等非文本）**不清**
+  - 读不到剪贴板（被其他程序占用）时**默认不清**，只提示「请手动清空」；`secret_clip_clear_on_unknown=1` 才恢复「读不到也盲清」的旧语义
+  - 锁定密码本、退出程序时立即清空并取消计时；普通切页不清空、不取消计时
+  - ⚠ 无法清除的副本：Windows 剪贴板历史（Win+V）、云同步、第三方剪贴板管理器、远程桌面剪贴板重定向；首次复制会提示一次
 - 首次设置主密码时给出红色强提醒：**「主密码丢失 = 数据永久无法恢复」**，并提供「不再提醒」勾选项
 
 > ⚠ 请务必牢记主密码。忘记主密码时，本程序**无法**也**不会**提供任何恢复途径。
@@ -103,6 +109,8 @@ moneybook/
 ├─ crypto.py            # PBKDF2 密钥派生 + AES-256-GCM 加解密 + 主密码校验器
 ├─ settings.py          # KEY-VALUE 设置层（主题/语言/小窗位置/自启开关…）
 ├─ trayapi.py           # Windows 开机自启（.url → .bat）
+├─ winapi.py            # M3 系统状态：全系统空闲秒数、锁屏检测（非 Windows 安全空操作）
+├─ winclip.py           # M3 剪贴板：明文 + 一次性 token 的读写清（非 Windows 安全空操作）
 ├─ filepanel.py         # 悬浮文件中转小窗（主应用内组件）
 ├─ ui/
 │  ├─ __init__.py
@@ -115,7 +123,9 @@ moneybook/
 │  ├─ __init__.py
 │  ├─ backup.py         # zip 在线备份 / 原子还原
 │  ├─ attachments.py    # 记账凭证图片落盘
-│  └─ ledger.py         # 记账表单校验与写库事务
+│  ├─ ledger.py         # 记账表单校验与写库事务
+│  ├─ secrets_session.py  # M3 密码本应用级会话 + 自动锁判据
+│  └─ clipboard_guard.py  # M3 复制后三态判定 + 条件清空剪贴板
 ├─ pages/
 │  ├─ __init__.py
 │  ├─ dashboard.py      # 总览
@@ -293,7 +303,8 @@ v4 追加 `idx_ledger_account`。
 
 以下项目在骨架代码中已写但需在 Windows 真机运行后确认或补齐：
 
-1. **密码本自动锁定定时器** —— `AUTO_LOCK_SEC` 常量已定义，闲置 5 分钟自动锁的回调尚未接线
+1. **密码本自动锁定 / 剪贴板清除** —— M3 已接线（`services/secrets_session.py` 轮询闲置 + 锁屏 + 休眠恢复；`services/clipboard_guard.py` 三态条件清空），
+   仍需 Windows 真机确认：锁屏、休眠唤醒、第三方程序占用剪贴板、Win+V 历史（需 Windows 真机确认）
 2. **记账页 UI 的 Windows 真机手感** —— M2 已接入记账页（分类增删、预算、凭证图片、分类占比、CSV 导出），
    真机需确认中文输入法、文件选择器与图表悬停表现（需 Windows 真机确认）
 3. **小窗文件拖入（on_drop）** —— 目前以 `on_hover` 占位，需按实际 Flet 版本补上拖拽事件

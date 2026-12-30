@@ -21,6 +21,7 @@ settings.py — MoneyBook 设置管理
   rhythm_enabled   仪表盘生活费节奏条开关（默认 1，需求 v1.3 §12.3）
   rhythm_basis     节奏条「本月剩余」口径：auto / budget / balance（默认 auto）
   rhythm_show_formula  是否显示「剩余 ÷ 天数」小字（默认 1）
+  secret_*         M3 密码本一次性查看（需求 v1.3 §12.5 / ADR-013 D-4）
 """
 
 import json
@@ -50,6 +51,15 @@ DEFAULTS = {
     "rhythm_enabled": "1",
     "rhythm_basis": "auto",
     "rhythm_show_formula": "1",
+    # —— M3 密码本一次性查看（需求 v1.3 §12.5）——
+    "secret_mask_default": "1",          # 只读：默认必须遮罩
+    "secret_reveal_sec": "10",           # 5 / 10 / 30
+    "secret_clip_clear_sec": "30",       # 0 / 15 / 30 / 60 / 120；0 = 关闭自动清除
+    "secret_clip_clear_only_if_same": "1",
+    "secret_clip_warn_history": "1",     # 首次复制提示 Win+V 风险
+    "secret_clip_clear_on_unknown": "0", # 1 = 读不到也盲清（需求 P-2 旧语义）
+    "secret_auto_lock_sec": "300",       # 30–3600
+    "secret_clip_guard": "",             # 仅 {token, expires_at}
 }
 
 
@@ -298,3 +308,40 @@ def quick_entry_last_account():
 
 def set_quick_entry_last_account(value):
     set_("quick_entry_last_account", str(value or ""))
+
+
+# ---------------------------------------------------------------
+# M3 密码本一次性查看（需求 v1.3 §12.5 / ADR-013 D-4）
+# ---------------------------------------------------------------
+
+SECRET_REVEAL_OPTIONS = (5, 10, 30)
+SECRET_CLIP_CLEAR_OPTIONS = (0, 15, 30, 60, 120)
+SECRET_AUTO_LOCK_MIN = 30
+SECRET_AUTO_LOCK_MAX = 3600
+DEFAULT_AUTO_LOCK_SEC = 300
+
+
+def secret_mask_default():
+    """列表/详情默认遮罩：固定开启，不提供关闭（需求 12.5 默认值）。"""
+    return True
+
+
+def secret_reveal_sec():
+    """查看明文时长；非法值回退 10 秒。"""
+    value = get_int("secret_reveal_sec", 10)
+    return value if value in SECRET_REVEAL_OPTIONS else 10
+
+
+def secret_clip_clear_sec():
+    """复制后自动清空剪贴板的秒数；0 = 关闭；非法值回退 30。"""
+    value = get_int("secret_clip_clear_sec", 30)
+    return value if value in SECRET_CLIP_CLEAR_OPTIONS else 30
+
+
+def secret_auto_lock_sec():
+    """闲置自动锁阈值，夹到 30–3600 秒；非法值回退 300。"""
+    try:
+        value = int(get("secret_auto_lock_sec", DEFAULT_AUTO_LOCK_SEC))
+    except (TypeError, ValueError):
+        return DEFAULT_AUTO_LOCK_SEC
+    return max(SECRET_AUTO_LOCK_MIN, min(SECRET_AUTO_LOCK_MAX, value))
