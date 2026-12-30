@@ -1,0 +1,896 @@
+From d8810c882688e9d8130497ad0078a88743f1c234 Mon Sep 17 00:00:00 2001
+From: traeagent <traeagent@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:06:25 +0800
+Subject: [PATCH 2/6] =?UTF-8?q?feat(m3):=20=E6=96=B0=E5=A2=9E=E6=AD=A3?=
+ =?UTF-8?q?=E5=BC=8F=E8=AE=BE=E7=BD=AE=E9=A1=B5=E5=B9=B6=E6=8E=A5=E5=85=A5?=
+ =?UTF-8?q?=E5=AF=BC=E8=88=AA?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- pages/settings.py：节奏条开关 / 口径 / 公式显示、密码本查看与剪贴板清空时长、
+  自动锁阈值（越界只标错不写、关闭清空需二次确认）、archive_* 全部设置键、
+  整库备份与还原（FilePicker + 后台任务 + 还原二次确认）、
+  db.journal_status() 降级提示与数据目录展示；on_show 重新读取设置
+- main.py：NAV_ITEMS 注册 settings 页（底栏与工具箱自动出现「设置」），
+  移除工具箱里无回调的「整库备份」占位行
+- settings.py：补 set_secret_reveal_sec / set_secret_clip_clear_sec /
+  set_secret_auto_lock_sec 三个类型化写入
+- tests：新增 test_m3_settings_ui（13 例），全量 304 例通过
+---
+ main.py                      |   7 +-
+ pages/settings.py            | 418 +++++++++++++++++++++++++++++++++++
+ settings.py                  |  19 ++
+ tests/test_m3_settings_ui.py | 336 ++++++++++++++++++++++++++++
+ ui/nav.py                    |   4 +-
+ 5 files changed, 779 insertions(+), 5 deletions(-)
+ create mode 100644 pages/settings.py
+ create mode 100644 tests/test_m3_settings_ui.py
+
+diff --git a/main.py b/main.py
+index ac0b0a9..c4df3eb 100644
+--- a/main.py
++++ b/main.py
+@@ -3,7 +3,7 @@ main.py — MoneyBook 主入口
+ 
+ 职责：
+   1. 初始化数据库（首次运行自动建表 + 写入学生向默认分类）
+-  2. 应用外壳：M2 皮肤/背景 + 底部导航（5 个 Tab + 工具箱面板）
++  2. 应用外壳：M2 皮肤/背景 + 底部导航（NAV_ITEMS 注册的页面 + 工具箱面板）
+      + 金色「＋ 记一笔」快捷入口
+   3. 页面缓存 + on_show 刷新；NAV_ITEMS 注册契约不变
+   4. 按设置加载悬浮文件中转小窗（主应用内组件）
+@@ -21,6 +21,7 @@ import flet as ft
+ import db
+ import settings
+ from pages import dashboard, ledger, inventory, bookmarks, secrets
++from pages import settings as settings_page
+ from filepanel import FilePanel
+ from panels.hotkey_core import CANDIDATE_HOTKEYS
+ from services import clipboard_guard, panel_control, quick_entry_service
+@@ -46,6 +47,7 @@ NAV_ITEMS = [
+     ("inventory", "库存", ft.icons.INVENTORY_2_OUTLINED, inventory),
+     ("bookmarks", "收藏夹", ft.icons.BOOKMARKS_OUTLINED, bookmarks),
+     ("secrets", "密码本", ft.icons.KEY_OUTLINED, secrets),
++    ("settings", "设置", ft.icons.SETTINGS_OUTLINED, settings_page),
+ ]
+ 
+ DOCK_H = DOCK_HEIGHT   # 底栏高度，与 ui/nav.py 保持一致
+@@ -111,7 +113,7 @@ def main(page: ft.Page):
+         content.content = cache[key]
+         active["key"] = key
+         dock.selected = key
+-        dock.refresh()                      # 重算 5 个 Tab 的胶囊 / 文字图标 / 黄条
++        dock.refresh()                      # 重算全部 Tab 的胶囊 / 文字图标 / 黄条
+         page.update()
+         if hasattr(mod, "on_show"):
+             mod.on_show(page)
+@@ -355,7 +357,6 @@ def main(page: ft.Page):
+                 settings.quick_hotkey(), on_click=lambda e: open_hotkey_dialog()),
+             row(ft.icons.WB_SUNNY_OUTLINED, "主题", theme_text),
+             row(ft.icons.TRANSLATE, "语言", lang_text),
+-            row(ft.icons.STORAGE_OUTLINED, "整库备份", "导出 / 还原"),
+         ], spacing=6, scroll=ft.ScrollMode.AUTO, expand=True)
+ 
+     def panel_height():
+diff --git a/pages/settings.py b/pages/settings.py
+new file mode 100644
+index 0000000..2d28bd8
+--- /dev/null
++++ b/pages/settings.py
+@@ -0,0 +1,418 @@
++"""
++pages/settings.py — 正式设置页（M3 交接 §4.2 / 需求 v1.3 §12）
++
++范围（本轮）：
++  - 节奏条口径与公式显示：rhythm_basis / rhythm_show_formula
++  - 密码本：查看时长、复制后剪贴板清空时长、自动锁阈值（secret_*）
++  - 拖入归档：archive_* 设置键（归档页面与小窗拖入另行排期）
++  - 整库备份与还原入口：db.backup_to / db.restore_from
++  - 存储状态：db.journal_status() 降级提示 + 数据目录
++
++约定：
++  - 与其它页一致实现 build(page)，由 main.NAV_ITEMS 注册；on_show 时重读设置
++  - 只读写 setting KV，不建表；改一项落一项，不用「保存」按钮
++  - 颜色一律取 ui.skin 语义 token，不写死；warning 仍只留给节奏条额度用完
++"""
++
++from __future__ import annotations
++
++import asyncio
++import os
++
++import flet as ft
++
++import db
++import settings
++from services import backup as backup_service
++from ui import components
++from ui import skin as skin_mod
++
++_PAGE_CTX = {}
++
++RHYTHM_BASIS_LABELS = (
++    ("auto", "自动（有预算按预算）"),
++    ("budget", "按预算"),
++    ("balance", "按余额"),
++)
++REVEAL_OPTIONS = ((5, "5 秒"), (10, "10 秒"), (30, "30 秒"))
++CLIP_OPTIONS = ((0, "关闭（不自动清空）"), (15, "15 秒"), (30, "30 秒"),
++                (60, "60 秒"), (120, "120 秒"))
++ARCHIVE_MODE_LABELS = (("copy", "复制（保留源文件）"), ("move", "移动（归档后删源）"))
++
++
++def on_show(page):
++    ctx = _PAGE_CTX.get(page)
++    if ctx:
++        ctx["refresh"]()
++
++
++def _options(pairs, stringify=False):
++    return [ft.dropdown.Option(str(k) if stringify else k, label) for k, label in pairs]
++
++
++def build(page: ft.Page):
++    skin = skin_mod.current()
++    try:
++        page._mb_skin = skin
++    except Exception:
++        pass
++
++    def toast(message, kind="success"):
++        components.toast(page, message, kind=kind)
++
++    # ---------- 行布局：左标题 + 说明，右控件 ----------
++    def row(label, control, hint=None):
++        left = [ft.Text(label, size=13, color=skin.text)]
++        if hint:
++            left.append(ft.Text(hint, size=11, color=skin.text3))
++        return ft.Row(
++            [ft.Column(left, spacing=2, expand=True), control],
++            spacing=16, vertical_alignment=ft.CrossAxisAlignment.CENTER)
++
++    def number_control(value, on_save, low, high, unit, label):
++        """数字输入：失焦 / 回车时校验并落库，越界只标错不写。"""
++        field = components.input_field(
++            skin, width=88, value=str(value), text_size=13,
++            keyboard_type=ft.KeyboardType.NUMBER)
++
++        def save(e=None):
++            try:
++                parsed = int((field.value or "").strip())
++            except (TypeError, ValueError):
++                parsed = None
++            if parsed is None or not low <= parsed <= high:
++                field.error_text = "%d–%d" % (low, high)
++                page.update()
++                return
++            field.error_text = None
++            actual = on_save(parsed)
++            field.value = str(actual)
++            page.update()
++            toast("%s已改为 %d %s" % (label, actual, unit))
++
++        field.on_blur = save
++        field.on_submit = save
++        return ft.Row([field, ft.Text(unit, size=12, color=skin.text2)],
++                      spacing=6, tight=True), field, save
++
++    # ---------- 节奏条 ----------
++    def _save_rhythm_enabled():
++        settings.set_rhythm_enabled(bool(rhythm_sw.value))
++        page.update()
++
++    rhythm_sw = ft.Switch(
++        value=settings.rhythm_enabled(), active_color=skin.accent,
++        on_change=lambda e: _save_rhythm_enabled())
++
++    basis_dd = components.dropdown(
++        skin, width=220, value=settings.rhythm_basis(),
++        options=_options(RHYTHM_BASIS_LABELS))
++
++    def on_basis(e=None):
++        settings.set_rhythm_basis(basis_dd.value)
++        basis_dd.value = settings.rhythm_basis()
++        page.update()
++        toast("节奏条口径：%s" % dict(RHYTHM_BASIS_LABELS)[basis_dd.value])
++
++    basis_dd.on_change = on_basis
++
++    def _save_formula():
++        settings.set_rhythm_show_formula(bool(formula_sw.value))
++        page.update()
++
++    formula_sw = ft.Switch(
++        value=settings.rhythm_show_formula(), active_color=skin.accent,
++        on_change=lambda e: _save_formula())
++
++    rhythm_panel = components.entry_panel(skin, "仪表盘节奏条", ft.Column([
++        row("在仪表盘显示节奏条", rhythm_sw, "关闭后仪表盘不显示「今天还能花多少」"),
++        row("「本月剩余」口径", basis_dd,
++            "自动：有预算按预算，没有预算按本月收入 − 支出"),
++        row("显示「剩余 ÷ 天数」小字", formula_sw),
++    ], spacing=14))
++
++    # ---------- 密码本 ----------
++    reveal_dd = components.dropdown(
++        skin, width=220, value=str(settings.secret_reveal_sec()),
++        options=_options(REVEAL_OPTIONS, stringify=True))
++
++    def on_reveal(e=None):
++        settings.set_secret_reveal_sec(reveal_dd.value)
++        reveal_dd.value = str(settings.secret_reveal_sec())
++        page.update()
++        toast("查看时长：%s" % dict(REVEAL_OPTIONS)[int(reveal_dd.value)])
++
++    reveal_dd.on_change = on_reveal
++
++    clip_dd = components.dropdown(
++        skin, width=220, value=str(settings.secret_clip_clear_sec()),
++        options=_options(CLIP_OPTIONS, stringify=True))
++
++    def apply_clip(value):
++        settings.set_secret_clip_clear_sec(value)
++        clip_dd.value = str(settings.secret_clip_clear_sec())
++        page.update()
++        toast("复制后清空剪贴板：%s" % dict(CLIP_OPTIONS)[int(clip_dd.value)])
++
++    def on_clip(e=None):
++        value = int(clip_dd.value)
++        if value != 0:
++            apply_clip(value)
++            return
++        # 关闭自动清空要二次确认（需求 v1.3 §12.5：0 = 关闭，需二次确认）
++        previous = str(settings.secret_clip_clear_sec())
++
++        def keep_on(ev):
++            clip_dd.value = previous
++            dlg.open = False
++            page.update()
++
++        def turn_off(ev):
++            dlg.open = False
++            apply_clip(0)
++
++        dlg = ft.AlertDialog(
++            modal=True, bgcolor=skin.dialog,
++            shape=ft.RoundedRectangleBorder(radius=20),
++            title=ft.Text("关闭自动清空剪贴板？", size=16,
++                          weight=ft.FontWeight.W_600, color=skin.text),
++            content=ft.Text(
++                "复制密码后剪贴板会一直保留明文，直到你复制别的内容或手动清空。"
++                "锁屏 / 退出应用时仍会清空。", size=12, color=skin.text2),
++            actions=[ft.TextButton("保持开启", on_click=keep_on),
++                     ft.TextButton("仍然关闭", on_click=turn_off,
++                                   style=ft.ButtonStyle(color=skin.danger))],
++        )
++        page.open(dlg)
++
++    clip_dd.on_change = on_clip
++
++    def _save_autolock(value):
++        settings.set_secret_auto_lock_sec(value)
++        return settings.secret_auto_lock_sec()
++
++    autolock_row, autolock_field, save_autolock = number_control(
++        settings.secret_auto_lock_sec(), _save_autolock,
++        settings.SECRET_AUTO_LOCK_MIN, settings.SECRET_AUTO_LOCK_MAX,
++        "秒", "自动锁阈值")
++
++    secret_panel = components.entry_panel(skin, "密码本", ft.Column([
++        row("点眼睛后明文显示", reveal_dd, "到时自动回遮，再点一次立即回遮"),
++        row("复制后清空剪贴板", clip_dd, "只在本程序写入的内容未变时才清"),
++        row("闲置自动锁", autolock_row, "页面闲置、系统闲置、锁屏、休眠恢复都会锁"),
++    ], spacing=14))
++
++    # ---------- 拖入归档 ----------
++    archive_sw = ft.Switch(
++        value=settings.archive_enabled(), active_color=skin.accent,
++        on_change=lambda e: _save_archive_switch("archive_enabled", archive_sw))
++    ask_sw = ft.Switch(
++        value=settings.archive_ask_before(), active_color=skin.accent,
++        on_change=lambda e: _save_archive_switch("archive_ask_before", ask_sw))
++    dup_sw = ft.Switch(
++        value=settings.archive_duplicate_check(), active_color=skin.accent,
++        on_change=lambda e: _save_archive_switch("archive_duplicate_check", dup_sw))
++
++    def _save_archive_switch(key, control):
++        settings.set_bool(key, bool(control.value))
++        page.update()
++
++    mode_dd = components.dropdown(
++        skin, width=220, value=settings.archive_mode(),
++        options=_options(ARCHIVE_MODE_LABELS))
++
++    def on_mode(e=None):
++        settings.set_archive_mode(mode_dd.value)
++        mode_dd.value = settings.archive_mode()
++        page.update()
++        toast("归档方式：%s" % dict(ARCHIVE_MODE_LABELS)[mode_dd.value])
++
++    mode_dd.on_change = on_mode
++
++    def _save_archive_int(setter, getter, value):
++        setter(value)
++        return getter()
++
++    file_mb_row, _, _ = number_control(
++        settings.archive_max_file_mb(),
++        lambda v: _save_archive_int(settings.set_archive_max_file_mb,
++                                    settings.archive_max_file_mb, v),
++        1, 2000, "MB", "单文件上限")
++    batch_mb_row, _, _ = number_control(
++        settings.archive_max_batch_mb(),
++        lambda v: _save_archive_int(settings.set_archive_max_batch_mb,
++                                    settings.archive_max_batch_mb, v),
++        1, 4096, "MB", "单次上限")
++    undo_days_row, _, _ = number_control(
++        settings.archive_undo_days(),
++        lambda v: _save_archive_int(settings.set_archive_undo_days,
++                                    settings.archive_undo_days, v),
++        1, 3650, "天", "撤销记录保留")
++    undo_limit_row, _, _ = number_control(
++        settings.archive_undo_limit(),
++        lambda v: _save_archive_int(settings.set_archive_undo_limit,
++                                    settings.archive_undo_limit, v),
++        1, 1000, "条", "撤销记录上限")
++
++    archive_panel = components.entry_panel(skin, "拖入归档", ft.Column([
++        row("启用拖入归档", archive_sw, "关闭时小窗不接收文件拖入"),
++        row("归档前确认", ask_sw, "每次拖入先选目标；可勾选「同类文件以后都这样」"),
++        row("归档方式", mode_dd, "移动只在复制与校验成功后才删源文件"),
++        row("单文件上限", file_mb_row),
++        row("单次上限", batch_mb_row, "不小于单文件上限"),
++        row("撤销记录保留", undo_days_row, "与条数上限先到者为准"),
++        row("撤销记录上限", undo_limit_row),
++        row("相同文件重复提示", dup_sw, "按 SHA-256 判断，只提示不拦截"),
++    ], spacing=14))
++
++    # ---------- 备份与还原 ----------
++    backup_picker = ft.FilePicker(on_result=lambda e: _backup_done(e))
++    restore_picker = ft.FilePicker(on_result=lambda e: _restore_picked(e))
++    page.overlay.append(backup_picker)
++    page.overlay.append(restore_picker)
++
++    def start_backup(e=None):
++        backup_picker.save_file(
++            dialog_title="整库备份", file_name=backup_service.format_backup_name(),
++            allowed_extensions=["zip"])
++
++    def _backup_done(e):
++        path = getattr(e, "path", None)
++        if not path:
++            return
++
++        async def run():
++            try:
++                await asyncio.to_thread(db.backup_to, path)
++            except Exception as exc:
++                toast("备份失败：%s" % exc, kind="error")
++                return
++            toast("已备份到 %s" % os.path.basename(path))
++
++        page.run_task(run)
++
++    def start_restore(e=None):
++        restore_picker.pick_files(
++            dialog_title="选择备份文件", allow_multiple=False,
++            allowed_extensions=["zip", "db"])
++
++    def _restore_picked(e):
++        files = getattr(e, "files", None) or []
++        if not files:
++            return
++        path = files[0].path
++
++        def close(ev=None):
++            dlg.open = False
++            page.update()
++
++        def confirm(ev=None):
++            close()
++
++            async def run():
++                try:
++                    await asyncio.to_thread(db.restore_from, path)
++                except Exception as exc:
++                    toast("还原失败：%s" % exc, kind="error")
++                    return
++                toast("已还原，请重启 MoneyBook 让各页面重新加载")
++
++            page.run_task(run)
++
++        dlg = ft.AlertDialog(
++            modal=True, bgcolor=skin.dialog,
++            shape=ft.RoundedRectangleBorder(radius=20),
++            title=ft.Text("从备份还原？", size=16, weight=ft.FontWeight.W_600,
++                          color=skin.text),
++            content=ft.Container(
++                width=340,
++                content=ft.Column([
++                    ft.Text(os.path.basename(path), size=12, color=skin.text,
++                            selectable=True),
++                    ft.Text("会覆盖当前数据库与附件；建议先「立即备份」。"
++                            "还原失败不会改动现有数据。", size=12, color=skin.text2),
++                ], spacing=8, tight=True)),
++            actions=[ft.TextButton("取消", on_click=close),
++                     ft.TextButton("还原", on_click=confirm,
++                                   style=ft.ButtonStyle(color=skin.danger))],
++        )
++        page.open(dlg)
++
++    backup_panel = components.entry_panel(skin, "备份与还原", ft.Column([
++        ft.Text("备份包含数据库与 attachments/ 附件，存成一个 zip；还原前会先校验包内结构。",
++                size=12, color=skin.text2),
++        ft.Row([
++            ft.ElevatedButton("立即备份", icon=ft.icons.SAVE_ALT_OUTLINED,
++                              bgcolor=skin.accent, color=skin.on_accent,
++                              on_click=start_backup),
++            ft.OutlinedButton("从备份还原", icon=ft.icons.RESTORE,
++                              on_click=start_restore,
++                              style=ft.ButtonStyle(color=skin.text2)),
++        ], spacing=12),
++    ], spacing=12))
++
++    # ---------- 存储状态 ----------
++    journal_title = ft.Text("", size=13, color=skin.text)
++    journal_desc = ft.Text("", size=11, color=skin.text2)
++    journal_icon = ft.Icon(ft.icons.CHECK_CIRCLE_OUTLINE, size=17,
++                           color=skin.text2)
++    data_dir_text = ft.Text(db.DATA_DIR, size=11, color=skin.text3,
++                            selectable=True)
++
++    def refresh_journal():
++        state = db.journal_status()
++        if state.get("fallback"):
++            journal_icon.icon = ft.icons.INFO_OUTLINE
++            journal_title.value = "日志模式已降级为 %s" % (state.get("mode") or "delete")
++            journal_desc.value = ("当前磁盘不支持 WAL（常见于网络盘 / 特殊文件系统）。"
++                                  "数据仍会保存，但并发写入更慢；备份/还原期间请勿强制结束程序。"
++                                  "把数据目录移到本机磁盘可恢复 WAL。")
++        else:
++            journal_icon.icon = ft.icons.CHECK_CIRCLE_OUTLINE
++            journal_title.value = "日志模式：WAL（正常）"
++            journal_desc.value = "备份走在线一致性快照，不需要关闭程序。"
++
++    storage_panel = components.entry_panel(skin, "存储", ft.Column([
++        ft.Row([journal_icon, ft.Column([journal_title, journal_desc],
++                                        spacing=2, expand=True)],
++               spacing=10, vertical_alignment=ft.CrossAxisAlignment.START),
++        ft.Column([ft.Text("数据目录", size=12, color=skin.text2), data_dir_text],
++                  spacing=2),
++    ], spacing=14))
++
++    # ---------- 组装 ----------
++    header = ft.Column([
++        ft.Text("设置", size=22, weight=ft.FontWeight.BOLD, color=skin.text),
++        ft.Text("所有改动立即生效，只保存在本机", size=12, color=skin.text2),
++    ], spacing=4)
++
++    root = ft.Column(
++        [header, rhythm_panel, secret_panel, archive_panel, backup_panel,
++         storage_panel],
++        spacing=16, scroll=ft.ScrollMode.AUTO, expand=True)
++
++    def refresh(update=True):
++        rhythm_sw.value = settings.rhythm_enabled()
++        basis_dd.value = settings.rhythm_basis()
++        formula_sw.value = settings.rhythm_show_formula()
++        reveal_dd.value = str(settings.secret_reveal_sec())
++        clip_dd.value = str(settings.secret_clip_clear_sec())
++        autolock_field.value = str(settings.secret_auto_lock_sec())
++        autolock_field.error_text = None
++        archive_sw.value = settings.archive_enabled()
++        ask_sw.value = settings.archive_ask_before()
++        dup_sw.value = settings.archive_duplicate_check()
++        mode_dd.value = settings.archive_mode()
++        for control, getter in ((file_mb_row, settings.archive_max_file_mb),
++                                (batch_mb_row, settings.archive_max_batch_mb),
++                                (undo_days_row, settings.archive_undo_days),
++                                (undo_limit_row, settings.archive_undo_limit)):
++            control.controls[0].value = str(getter())
++            control.controls[0].error_text = None
++        refresh_journal()
++        if update:
++            page.update()
++
++    refresh(update=False)
++    _PAGE_CTX[page] = {"refresh": refresh}
++    return root
+diff --git a/settings.py b/settings.py
+index 5f28720..7985b30 100644
+--- a/settings.py
++++ b/settings.py
+@@ -357,6 +357,25 @@ def secret_auto_lock_sec():
+     return max(SECRET_AUTO_LOCK_MIN, min(SECRET_AUTO_LOCK_MAX, value))
+ 
+ 
++def set_secret_reveal_sec(value):
++    """写入查看时长；不在 5/10/30 内回退 10。"""
++    value = int(value)
++    set_int("secret_reveal_sec", value if value in SECRET_REVEAL_OPTIONS else 10)
++
++
++def set_secret_clip_clear_sec(value):
++    """写入剪贴板清空时长；不在 0/15/30/60/120 内回退 30。"""
++    value = int(value)
++    set_int("secret_clip_clear_sec",
++            value if value in SECRET_CLIP_CLEAR_OPTIONS else 30)
++
++
++def set_secret_auto_lock_sec(value):
++    """写入自动锁阈值，夹到 30–3600 秒。"""
++    set_int("secret_auto_lock_sec",
++            max(SECRET_AUTO_LOCK_MIN, min(SECRET_AUTO_LOCK_MAX, int(value))))
++
++
+ # ---------------------------------------------------------------
+ # 拖入归档（需求 v1.3 §12.4 / ADR-013 §2.3）
+ # 本轮只提供数据层读取，设置页控件另行排期。
+diff --git a/tests/test_m3_settings_ui.py b/tests/test_m3_settings_ui.py
+new file mode 100644
+index 0000000..8d6493b
+--- /dev/null
++++ b/tests/test_m3_settings_ui.py
+@@ -0,0 +1,336 @@
++"""
++tests/test_m3_settings_ui.py — 设置页验收用例（stdlib unittest，无真实窗口）
++
++用 FakePage 承载 pages.settings.build()，覆盖：
++  - 页面结构：build(page) 返回可滚动 Column，FilePicker 挂到 overlay
++  - 节奏条：rhythm_basis / rhythm_show_formula 改动立即落库
++  - 密码本：查看时长、剪贴板清空时长（0 需二次确认，取消保持原值）、
++    自动锁阈值范围校验与落库
++  - 归档：四个开关/下拉与四个数字项的读写与夹取
++  - 备份/还原：FilePicker 回调 → 后台任务 → zip 真实产出；还原确认后覆盖数据库
++  - 存储：db.journal_status() 正常与降级两种文案
++  - on_show 重新读取设置（备份还原后刷新用）
++
++图形界面观感仍需 Windows 真机确认；本文件只验证接线与数据流。
++"""
++
++import asyncio
++import os
++import shutil
++import sys
++import tempfile
++import unittest
++import unittest.mock
++from types import SimpleNamespace
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++if ROOT not in sys.path:
++    sys.path.insert(0, ROOT)
++
++import flet as ft  # noqa: E402
++
++import db  # noqa: E402
++import settings  # noqa: E402
++from pages import settings as settings_page  # noqa: E402
++
++
++class FakePage:
++    """只实现设置页用到的 Page 能力：update / open / overlay / run_task。"""
++
++    def __init__(self):
++        self.overlay = []
++        self.snack_bar = None
++        self.opened = []
++        self.tasks = []
++        self.theme_mode = ft.ThemeMode.DARK
++        self.platform_brightness = ft.Brightness.DARK
++
++    def update(self):
++        pass
++
++    def open(self, dlg):
++        self.opened.append(dlg)
++
++    def run_task(self, handler):
++        self.tasks.append(handler)
++
++
++class Sandbox:
++    def __enter__(self):
++        self.dir = tempfile.mkdtemp(prefix="moneybook-settings-")
++        self.old = (db.DATA_DIR, db.DB_PATH, db.ATTACHMENTS_DIR)
++        db.DATA_DIR = self.dir
++        db.DB_PATH = os.path.join(self.dir, "moneybook.db")
++        db.ATTACHMENTS_DIR = os.path.join(self.dir, "attachments")
++        return self
++
++    def __exit__(self, *exc):
++        db.DATA_DIR, db.DB_PATH, db.ATTACHMENTS_DIR = self.old
++        shutil.rmtree(self.dir, ignore_errors=True)
++
++    def path(self, *parts):
++        return os.path.join(self.dir, *parts)
++
++
++def walk(control):
++    """深度遍历控件树（Flet 控件把子控件放在 controls/content/actions 等字段）。"""
++    yield control
++    for attr in ("controls", "content", "actions", "title", "leading", "trailing"):
++        value = getattr(control, attr, None)
++        if isinstance(value, list):
++            for item in value:
++                yield from walk(item)
++        elif isinstance(value, ft.Control):
++            yield from walk(value)
++
++
++def find(control, cls):
++    return [c for c in walk(control) if isinstance(c, cls)]
++
++
++def by_value(controls, value):
++    for control in controls:
++        if str(control.value) == str(value):
++            return control
++    raise AssertionError("找不到值为 %s 的控件" % value)
++
++
++class SettingsPageTests(unittest.TestCase):
++
++    def setUp(self):
++        self.box = Sandbox().__enter__()
++        db.init_db()
++
++    def tearDown(self):
++        self.box.__exit__()
++
++    def build(self):
++        page = FakePage()
++        root = settings_page.build(page)
++        return page, root
++
++    # ---------- 结构 ----------
++
++    def test_build_returns_scrollable_page_with_pickers(self):
++        page, root = self.build()
++        self.assertIsInstance(root, ft.Column)
++        self.assertEqual(root.scroll, ft.ScrollMode.AUTO)
++        self.assertEqual(len(page.overlay), 2, "备份 / 还原各一个 FilePicker")
++        titles = [c.value for c in find(root, ft.Text)]
++        for expected in ("设置", "仪表盘节奏条", "密码本", "拖入归档",
++                         "备份与还原", "存储"):
++            self.assertIn(expected, titles)
++
++    # ---------- 节奏条 ----------
++
++    def test_rhythm_basis_and_formula_persist(self):
++        page, root = self.build()
++        drops = find(root, ft.Dropdown)
++        basis = [d for d in drops if any(o.key == "auto" for o in d.options)][0]
++        self.assertEqual(basis.value, "auto")
++
++        basis.value = "balance"
++        basis.on_change(None)
++        self.assertEqual(settings.rhythm_basis(), "balance")
++
++        switches = find(root, ft.Switch)
++        # 顺序约定：0=节奏条开关 1=公式显示 2=归档总开关 3=归档前确认 4=相同文件提示
++        switches[0].value = False
++        switches[0].on_change(None)
++        self.assertFalse(settings.rhythm_enabled())
++
++        switches[1].value = False
++        switches[1].on_change(None)
++        self.assertFalse(settings.rhythm_show_formula())
++
++    # ---------- 密码本 ----------
++
++    def test_reveal_seconds_persist(self):
++        page, root = self.build()
++        drops = find(root, ft.Dropdown)
++        reveal = [d for d in drops if [o.key for o in d.options] == ["5", "10", "30"]][0]
++        self.assertEqual(reveal.value, "10")
++        reveal.value = "30"
++        reveal.on_change(None)
++        self.assertEqual(settings.secret_reveal_sec(), 30)
++        self.assertEqual(reveal.value, "30")
++
++    def test_clip_clear_zero_needs_confirmation(self):
++        page, root = self.build()
++        drops = find(root, ft.Dropdown)
++        clip = [d for d in drops if any(o.key == "120" for o in d.options)][0]
++        self.assertEqual(clip.value, "30")
++
++        # 选「关闭」先弹确认；取消则保持原值
++        clip.value = "0"
++        clip.on_change(None)
++        self.assertEqual(len(page.opened), 1)
++        page.opened[-1].actions[0].on_click(None)
++        self.assertEqual(settings.secret_clip_clear_sec(), 30)
++        self.assertEqual(clip.value, "30")
++
++        # 确认后才写入 0
++        clip.value = "0"
++        clip.on_change(None)
++        page.opened[-1].actions[1].on_click(None)
++        self.assertEqual(settings.secret_clip_clear_sec(), 0)
++
++        # 非 0 选项直接生效，不弹窗
++        clip.value = "15"
++        clip.on_change(None)
++        self.assertEqual(settings.secret_clip_clear_sec(), 15)
++        self.assertEqual(len(page.opened), 2)
++
++    def test_autolock_field_validates_range(self):
++        page, root = self.build()
++        fields = find(root, ft.TextField)
++        field = by_value(fields, settings.secret_auto_lock_sec())
++        self.assertEqual(field.value, "300")
++
++        field.value = "10"                 # 小于下限：只标错、不落库
++        field.on_blur(None)
++        self.assertIsNotNone(field.error_text)
++        self.assertEqual(settings.secret_auto_lock_sec(), 300)
++
++        field.value = "120"
++        field.on_blur(None)
++        self.assertFalse(field.error_text)
++        self.assertEqual(settings.secret_auto_lock_sec(), 120)
++
++        field.value = "999999"             # 超上限：同样只标错
++        field.on_submit(None)
++        self.assertIsNotNone(field.error_text)
++        self.assertEqual(settings.secret_auto_lock_sec(), 120)
++
++    # ---------- 拖入归档 ----------
++
++    def test_archive_switches_and_mode_persist(self):
++        page, root = self.build()
++        switches = find(root, ft.Switch)
++        # 0=节奏条 1=公式显示 2=归档总开关 3=归档前确认 4=相同文件提示
++        switches[2].value = True
++        switches[2].on_change(None)
++        switches[3].value = False
++        switches[3].on_change(None)
++        switches[4].value = False
++        switches[4].on_change(None)
++        self.assertTrue(settings.archive_enabled())
++        self.assertFalse(settings.archive_ask_before())
++        self.assertFalse(settings.archive_duplicate_check())
++
++        drops = find(root, ft.Dropdown)
++        mode = [d for d in drops if any(o.key == "move" for o in d.options)][0]
++        self.assertEqual(mode.value, "copy")
++        mode.value = "move"
++        mode.on_change(None)
++        self.assertEqual(settings.archive_mode(), "move")
++
++    def test_archive_numbers_clamp(self):
++        page, root = self.build()
++        fields = find(root, ft.TextField)
++
++        file_mb = by_value(fields, settings.archive_max_file_mb())
++        file_mb.value = "0"                # 低于下限：标错、不写
++        file_mb.on_blur(None)
++        self.assertIsNotNone(file_mb.error_text)
++        self.assertEqual(settings.archive_max_file_mb(), 200)
++
++        file_mb.value = "300"
++        file_mb.on_blur(None)
++        self.assertEqual(settings.archive_max_file_mb(), 300)
++
++        # 单次上限不得小于单文件上限：写入 100 会被夹回 300，并回填输入框
++        batch = by_value(fields, 1024)
++        batch.value = "100"
++        batch.on_blur(None)
++        self.assertEqual(settings.archive_max_batch_mb(), 300)
++        self.assertEqual(batch.value, "300")
++
++        days = by_value(fields, settings.archive_undo_days())
++        days.value = "3650"
++        days.on_blur(None)
++        self.assertEqual(settings.archive_undo_days(), 3650)
++
++        limit = by_value(fields, 50)
++        limit.value = "1000"
++        limit.on_blur(None)
++        self.assertEqual(settings.archive_undo_limit(), 1000)
++
++    # ---------- 备份 / 还原 ----------
++
++    def test_backup_picker_writes_zip(self):
++        page, _root = self.build()
++        dest = self.box.path("backup.zip")
++        page.overlay[0].on_result(SimpleNamespace(path=dest))
++        self.assertEqual(len(page.tasks), 1)
++
++        asyncio.run(page.tasks.pop()())
++        self.assertTrue(os.path.isfile(dest))
++        self.assertIn("已备份到", page.snack_bar.content.value)
++
++    def test_restore_confirm_replaces_database(self):
++        page, _root = self.build()
++        dest = self.box.path("backup.zip")
++        page.overlay[0].on_result(SimpleNamespace(path=dest))
++        asyncio.run(page.tasks.pop()())
++
++        db.add_todo("还原后应消失")
++        self.assertEqual(len(db.list_todos()), 1)
++
++        # 选中备份 → 弹确认；取消不还原
++        page.overlay[1].on_result(SimpleNamespace(files=[SimpleNamespace(path=dest)]))
++        self.assertEqual(len(page.opened), 1)
++        page.opened[-1].actions[0].on_click(None)
++        self.assertEqual(len(page.tasks), 0)
++        self.assertEqual(len(db.list_todos()), 1)
++
++        # 再选一次并确认 → 后台还原
++        page.overlay[1].on_result(SimpleNamespace(files=[SimpleNamespace(path=dest)]))
++        page.opened[-1].actions[1].on_click(None)
++        asyncio.run(page.tasks.pop()())
++        self.assertEqual(db.list_todos(), [])
++        self.assertIn("已还原", page.snack_bar.content.value)
++
++    def test_file_picker_cancel_is_noop(self):
++        page, _root = self.build()
++        page.overlay[0].on_result(SimpleNamespace(path=None))
++        page.overlay[1].on_result(SimpleNamespace(files=None))
++        self.assertEqual(page.tasks, [])
++        self.assertEqual(page.opened, [])
++
++    # ---------- 存储状态 ----------
++
++    def test_journal_status_normal(self):
++        _page, root = self.build()
++        texts = [c.value for c in find(root, ft.Text)]
++        self.assertIn("日志模式：WAL（正常）", texts)
++
++    def test_journal_status_fallback_notice(self):
++        with unittest.mock.patch.object(
++                db, "journal_status",
++                return_value={"mode": "delete", "fallback": True}):
++            _page, root = self.build()
++        texts = [c.value for c in find(root, ft.Text)]
++        self.assertIn("日志模式已降级为 delete", texts)
++        joined = " ".join(t for t in texts if isinstance(t, str))
++        self.assertIn("本机磁盘", joined)
++
++    def test_on_show_reloads_values(self):
++        page, root = self.build()
++        settings.set_rhythm_basis("budget")
++        settings.set_secret_reveal_sec(5)
++        settings.set_archive_max_file_mb(50)
++
++        settings_page.on_show(page)
++
++        drops = find(root, ft.Dropdown)
++        basis = [d for d in drops if any(o.key == "auto" for o in d.options)][0]
++        reveal = [d for d in drops if [o.key for o in d.options] == ["5", "10", "30"]][0]
++        fields = find(root, ft.TextField)
++        self.assertEqual(basis.value, "budget")
++        self.assertEqual(reveal.value, "5")
++        self.assertTrue(any(str(f.value) == "50" for f in fields))
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)
+diff --git a/ui/nav.py b/ui/nav.py
+index 9c4bbd4..1031a93 100644
+--- a/ui/nav.py
++++ b/ui/nav.py
+@@ -2,7 +2,7 @@
+ 
+ 职责：
+   - tokens(page)：按当前主题（含 SYSTEM 跟随系统）产出配色
+-  - Dock：四宫格启动按钮 + 5 个药丸 Tab + 右侧工具位（小窗 / 面板）
++  - Dock：四宫格启动按钮 + NAV_ITEMS 药丸 Tab（当前 6 个）+ 右侧工具位（小窗 / 面板）
+ 
+ 约定：
+   - NAV_ITEMS 原样传入，pages/*.py 的 build(page) 契约不变
+@@ -47,7 +47,7 @@ def tokens(page: ft.Page) -> dict:
+ 
+ 
+ class Dock:
+-    """底部导航：启动按钮 + 5 个 Tab + 右侧工具位。"""
++    """底部导航：启动按钮 + NAV_ITEMS 药丸 Tab + 右侧工具位。"""
+ 
+     def __init__(self, page, items, on_select, on_toggle_panel, on_open_panel,
+                  extra=None):
+-- 
+2.47.3
+

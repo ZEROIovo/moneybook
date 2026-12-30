@@ -1,0 +1,2351 @@
+From 875a0e0ec8beb8e9a5b0d525bd5d1e8cf4122f17 Mon Sep 17 00:00:00 2001
+From: traeagent <traeagent@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:16:33 +0800
+Subject: [PATCH 3/6] =?UTF-8?q?feat(m3):=20=E5=B0=8F=E7=AA=97=E8=BF=81?=
+ =?UTF-8?q?=E7=A7=BB=E5=88=B0=20PySide6=20=E5=AE=BF=E4=B8=BB=EF=BC=8C?=
+ =?UTF-8?q?=E5=AE=9E=E7=8E=B0=E7=A3=81=E5=90=B8=E4=B8=8E=E6=8B=96=E5=85=A5?=
+ =?UTF-8?q?=E5=BD=92=E6=A1=A3?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- panels/file_shelf.py：悬浮文件中转小窗（置顶、无边框、拖动、松手吸附、拖入确认卡）
+- panels/host.py：一进程多窗，新增 shelf_show/shelf_hide/shelf_toggle/shelf_config/archive_result
+  与 drop_received/geometry_changed/shelf_visibility 事件
+- panels/shelf_geometry.py：吸附、夹取、多屏恢复（纯函数，可单测）
+- services/drop_rules.py：需求 v1.3 §12.4 内置分类规则（宿主与主程序共用）
+- services/shelf_service.py：主程序侧唯一写库方，接到 drop_received 后走 services/archive.py
+- main.py：小窗开关/位置记忆改走宿主，拖入结果回执 + toast + 页面刷新
+- 删除 Flet 版 filepanel.py（能力已被宿主小窗取代）
+- tests/test_m3_panel_shelf.py：38 个用例（几何、规则、IPC、归档接线）
+---
+ MoneyBook.spec               |   8 +-
+ README.md                    |  10 +-
+ filepanel.py                 | 292 ------------------
+ main.py                      | 101 +++++--
+ panels/file_shelf.py         | 561 +++++++++++++++++++++++++++++++++++
+ panels/host.py               |  54 +++-
+ panels/shelf_geometry.py     | 151 ++++++++++
+ services/archive.py          |   5 +-
+ services/drop_rules.py       | 218 ++++++++++++++
+ services/ipc.py              |   4 +
+ services/panel_control.py    |  40 ++-
+ services/shelf_service.py    | 168 +++++++++++
+ tests/test_m3_panel_shelf.py | 405 +++++++++++++++++++++++++
+ 13 files changed, 1685 insertions(+), 332 deletions(-)
+ delete mode 100644 filepanel.py
+ create mode 100644 panels/file_shelf.py
+ create mode 100644 panels/shelf_geometry.py
+ create mode 100644 services/drop_rules.py
+ create mode 100644 services/shelf_service.py
+ create mode 100644 tests/test_m3_panel_shelf.py
+
+diff --git a/MoneyBook.spec b/MoneyBook.spec
+index 234f56d..5fdd9c7 100644
+--- a/MoneyBook.spec
++++ b/MoneyBook.spec
+@@ -134,8 +134,12 @@ a_main = Analysis(
+         "ui.nav",
+         "services.panel_control",
+         "services.quick_entry_service",
++        "services.shelf_service",
++        "services.archive",
++        "services.drop_rules",
+         "services.ipc",
+         "panels.hotkey_core",
++        "panels.shelf_geometry",
+     ],
+     hookspath=[],
+     hooksconfig={},
+@@ -178,7 +182,9 @@ a_panels = Analysis(
+     pathex=[ROOT],
+     binaries=[],
+     datas=LICENSE_DATAS,
+-    hiddenimports=["PySide6.QtCore", "PySide6.QtGui", "PySide6.QtWidgets"],
++    hiddenimports=["PySide6.QtCore", "PySide6.QtGui", "PySide6.QtWidgets",
++                   "panels.file_shelf", "panels.shelf_geometry",
++                   "panels.quick_entry_window", "services.drop_rules"],
+     hookspath=[],
+     hooksconfig={},
+     runtime_hooks=[],
+diff --git a/README.md b/README.md
+index 9ec0ded..56eab58 100644
+--- a/README.md
++++ b/README.md
+@@ -17,7 +17,7 @@
+ | **库存 Inventory** | 物品数量增减（±1 快捷按钮）、存放位置、低库存标记与预警计数 |
+ | **收藏夹 Bookmarks** | 收藏网站标题 / 链接，支持搜索，一键用系统浏览器打开 |
+ | **密码本 Secrets** | 主密码解锁后查看条目，密码以 `••••••` 显示，一键复制到剪贴板 |
+-| **悬浮小窗 FilePanel** | 文件中转站：暂存待整理的文件，批量勾选，**复制 / 移动** 双模式，选择目标文件夹，同名自动重命名，记住窗口位置并吸附屏幕边缘 |
++| **悬浮文件中转小窗** | 由 PySide6 宿主承载（`panels/file_shelf.py`）：置顶、可拖动、松手吸附屏幕边缘、记住位置；拖入文件按内置规则归档到收藏夹·文件或库存附件（复制校验、同名重命名、可整批撤销） |
+ 
+ ---
+ 
+@@ -28,8 +28,7 @@
+ - **依赖**（见 `requirements.txt`）：
+   - `flet==0.24.1`（锁定版本：0.21.2 没有 `page.window`；1.1.x 移除 `ft.app` / `ft.colors` / `ElevatedButton` / `Page.set_clipboard`，装到就起不来；0.24.1 是当前骨架零改动可运行的版本）
+   - `cryptography>=42.0.0`
+-
+-> 小窗的「选择文件夹」功能依赖 Python 自带的 `tkinter`，Windows 官方安装包默认自带，无需额外安装。
++  - `PySide6-Essentials==6.8.1`（宿主：全局热键、快速记账输入条、悬浮文件中转小窗）
+ 
+ ---
+ 
+@@ -111,7 +110,10 @@ moneybook/
+ ├─ trayapi.py           # Windows 开机自启（.url → .bat）
+ ├─ winapi.py            # M3 系统状态：全系统空闲秒数、锁屏检测（非 Windows 安全空操作）
+ ├─ winclip.py           # M3 剪贴板：明文 + 一次性 token 的读写清（非 Windows 安全空操作）
+-├─ filepanel.py         # 悬浮文件中转小窗（主应用内组件）
++├─ panels/              # PySide6 宿主（零 DB 依赖）：热键、快速记账输入条、悬浮文件中转小窗
++│  ├─ host.py           # 宿主入口：一进程多窗 + IPC 分发
++│  ├─ file_shelf.py     # 悬浮文件中转小窗（拖入 / 磁吸 / 置顶）
++│  └─ shelf_geometry.py # 小窗吸附与多屏夹回（纯函数，可单测）
+ ├─ ui/
+ │  ├─ __init__.py
+ │  ├─ nav.py            # 底部 dock：主题 tokens + Dock 组件
+diff --git a/filepanel.py b/filepanel.py
+deleted file mode 100644
+index 4b5b9ea..0000000
+--- a/filepanel.py
++++ /dev/null
+@@ -1,292 +0,0 @@
+-"""
+-filepanel.py — 悬浮文件中转小窗（主应用内组件）
+-
+-需求（v1.1）：
+-  - 跟随主应用启动；可单独开关；置顶、可拖动、记住位置、吸附边缘
+-  - 文件中转站：拖文件入窗暂存 → 批量选中 → 切换「复制/移动」模式
+-  - 目标文件夹快捷按钮 + 临时「选择文件夹…」
+-  - 同名冲突自动重命名：报告.pdf → 报告(1).pdf
+-  - 明确不做：跟随资源管理器的进程 hook（改用拖动手动操作）
+-
+-实现说明：
+-  Flet 桌面对文件拖入事件（on_drop）与系统级拖拽有版本差异，
+-  这里用一个轻量浮层（overlay Container）+ 相对绝对定位来近似实现悬浮窗：
+-  位置记忆存 settings，吸附边缘用窗口宽度换算。
+-"""
+-
+-import os
+-import shutil
+-
+-import flet as ft
+-import settings
+-
+-# 小窗默认尺寸
+-PANEL_W = 300
+-PANEL_H = 380
+-EDGE_SNAP = 24  # 距离边缘多少像素内自动吸附
+-
+-
+-class FilePanel:
+-    def __init__(self, page: ft.Page):
+-        self.page = page
+-        self.visible = False
+-        self.mode = "copy"          # copy / move
+-        self.staged = []            # 暂存的文件路径列表
+-        self.selected = set()       # 批量选中的暂存项
+-        self.target_dir = None      # 目标文件夹
+-
+-        self._build()
+-
+-    # ---------------------------------------------------------
+-    # UI 构建
+-    # ---------------------------------------------------------
+-
+-    def _build(self):
+-        self.stage_list = ft.Column(spacing=4, height=180, scroll=ft.ScrollMode.AUTO)
+-        self.mode_text = ft.Text("模式：复制", size=12)
+-        self.target_text = ft.Text("未选目标", size=12, color=ft.colors.ON_SURFACE_VARIANT)
+-
+-        panel_content = ft.Container(
+-            width=PANEL_W,
+-            height=PANEL_H,
+-            border_radius=14,
+-            bgcolor=ft.colors.SURFACE,
+-            border=ft.border.all(1, ft.colors.OUTLINE_VARIANT),
+-            padding=12,
+-            content=ft.Column(
+-                [
+-                    ft.Row(
+-                        [
+-                            ft.Icon(ft.icons.PICTURE_IN_PICTURE_OUTLINED, size=18),
+-                            ft.Text("文件中转", size=13, weight=ft.FontWeight.BOLD),
+-                            ft.Container(expand=True),
+-                            ft.IconButton(ft.icons.CLOSE, icon_size=16,
+-                                          on_click=lambda e: self.hide()),
+-                        ],
+-                        spacing=6,
+-                    ),
+-                    ft.Divider(height=6),
+-                    ft.Row(
+-                        [
+-                            ft.ElevatedButton("复制", on_click=lambda e: self._set_mode("copy")),
+-                            ft.ElevatedButton("移动", on_click=lambda e: self._set_mode("move")),
+-                            self.mode_text,
+-                        ],
+-                        spacing=6,
+-                    ),
+-                    ft.Divider(height=6),
+-                    ft.Container(
+-                        content=ft.Text("拖入文件到此区域", size=12,
+-                                        color=ft.colors.ON_SURFACE_VARIANT),
+-                        height=60, alignment=ft.alignment.center,
+-                        border=ft.border.all(1, ft.colors.OUTLINE),
+-                        border_radius=8,
+-                        on_hover=lambda e: None,
+-                    ),
+-                    self.stage_list,
+-                    ft.Divider(height=6),
+-                    ft.Row(
+-                        [
+-                            ft.ElevatedButton("选择文件夹…", on_click=self._pick_folder),
+-                            self.target_text,
+-                        ],
+-                        spacing=6,
+-                    ),
+-                    ft.Row(
+-                        [
+-                            ft.ElevatedButton("应用到选中", on_click=lambda e: self._apply()),
+-                            ft.TextButton("清空", on_click=lambda e: self._clear()),
+-                        ],
+-                        spacing=6,
+-                    ),
+-                ],
+-                spacing=6,
+-                tight=True,
+-            ),
+-        )
+-
+-        # 浮层容器（绝对定位）
+-        self.container = ft.Container(
+-            content=panel_content,
+-            left=0, top=0,
+-            visible=False,
+-        )
+-
+-    # ---------------------------------------------------------
+-    # 显示 / 隐藏 / 切换
+-    # ---------------------------------------------------------
+-
+-    def show(self):
+-        self.visible = True
+-        self.container.visible = True
+-        self._restore_pos()
+-        # 若 page.overlay 存在则挂到 overlay，实现浮窗
+-        try:
+-            if hasattr(self.page, "overlay"):
+-                if self.container not in self.page.overlay:
+-                    self.page.overlay.append(self.container)
+-        except Exception:
+-            pass
+-        self._refresh_stage()
+-        self.page.update()
+-
+-    def hide(self):
+-        self.visible = False
+-        self.container.visible = False
+-        settings.set_panel_enabled(False)
+-        self.page.update()
+-
+-    def toggle(self):
+-        if self.visible:
+-            self.hide()
+-        else:
+-            self.show()
+-
+-    # ---------------------------------------------------------
+-    # 位置记忆 / 吸附边缘
+-    # ---------------------------------------------------------
+-
+-    def _restore_pos(self):
+-        pos = settings.panel_pos()
+-        if pos:
+-            x, y = pos
+-        else:
+-            # 默认右上角
+-            try:
+-                win = self.page.window
+-                x = (win.width or 1080) - PANEL_W - EDGE_SNAP
+-                y = 80
+-            except Exception:
+-                x, y = 780, 80
+-        self.container.left = x
+-        self.container.top = y
+-
+-    def _snap_edge(self, x, y):
+-        """靠近左右边缘时吸附。"""
+-        try:
+-            win_w = self.page.window.width or 1080
+-        except Exception:
+-            win_w = 1080
+-        if x < EDGE_SNAP:
+-            x = EDGE_SNAP
+-        elif x + PANEL_W > win_w - EDGE_SNAP:
+-            x = win_w - PANEL_W - EDGE_SNAP
+-        if y < EDGE_SNAP:
+-            y = EDGE_SNAP
+-        return x, y
+-
+-    def _save_pos(self):
+-        settings.set_panel_pos(int(self.container.left or 0),
+-                               int(self.container.top or 0))
+-
+-    # ---------------------------------------------------------
+-    # 模式 / 目标文件夹
+-    # ---------------------------------------------------------
+-
+-    def _set_mode(self, m):
+-        self.mode = m
+-        self.mode_text.value = "模式：复制" if m == "copy" else "模式：移动"
+-        self.page.update()
+-
+-    def _pick_folder(self, e):
+-        # Flet 桌面端文件选择器
+-        try:
+-            import tkinter
+-            from tkinter import filedialog
+-            root = tkinter.Tk()
+-            root.withdraw()
+-            d = filedialog.askdirectory()
+-            root.destroy()
+-            if d:
+-                self.target_dir = d
+-                self.target_text.value = d
+-                self.page.update()
+-        except Exception:
+-            pass
+-
+-    # ---------------------------------------------------------
+-    # 暂存与执行
+-    # ---------------------------------------------------------
+-
+-    def stage_files(self, paths):
+-        """外部调用：把文件加入暂存区。"""
+-        for p in paths:
+-            if p and p not in self.staged:
+-                self.staged.append(p)
+-                self.selected.add(p)
+-        self._refresh_stage()
+-        self.page.update()
+-
+-    def _refresh_stage(self):
+-        self.stage_list.controls.clear()
+-        for p in self.staged:
+-            name = os.path.basename(p)
+-            checked = p in self.selected
+-            self.stage_list.controls.append(
+-                ft.Row(
+-                    [
+-                        ft.Checkbox(value=checked,
+-                                    on_change=lambda e, fp=p: self._toggle_sel(fp, e.control.value)),
+-                        ft.Text(name, size=12, expand=True),
+-                        ft.IconButton(ft.icons.CLOSE, icon_size=14,
+-                                      on_click=lambda e, fp=p: self._remove_stage(fp)),
+-                    ],
+-                    spacing=4,
+-                )
+-            )
+-
+-    def _toggle_sel(self, fp, val):
+-        if val:
+-            self.selected.add(fp)
+-        else:
+-            self.selected.discard(fp)
+-
+-    def _remove_stage(self, fp):
+-        if fp in self.staged:
+-            self.staged.remove(fp)
+-        self.selected.discard(fp)
+-        self._refresh_stage()
+-        self.page.update()
+-
+-    def _clear(self):
+-        self.staged.clear()
+-        self.selected.clear()
+-        self._refresh_stage()
+-        self.page.update()
+-
+-    def _unique_dest(self, dest_path):
+-        """同名冲突自动重命名：报告.pdf → 报告(1).pdf。"""
+-        if not os.path.exists(dest_path):
+-            return dest_path
+-        base, ext = os.path.splitext(dest_path)
+-        i = 1
+-        while True:
+-            cand = f"{base}({i}){ext}"
+-            if not os.path.exists(cand):
+-                return cand
+-            i += 1
+-
+-    def _apply(self):
+-        if not self.target_dir:
+-            return
+-        targets = list(self.selected) if self.selected else list(self.staged)
+-        for src in targets:
+-            if not os.path.exists(src):
+-                continue
+-            dest = os.path.join(self.target_dir, os.path.basename(src))
+-            dest = self._unique_dest(dest)
+-            try:
+-                if self.mode == "move":
+-                    shutil.move(src, dest)
+-                else:
+-                    shutil.copy2(src, dest)
+-            except Exception:
+-                pass
+-        # 移动完成后从暂存移除
+-        if self.mode == "move":
+-            for s in targets:
+-                if s in self.staged:
+-                    self.staged.remove(s)
+-                self.selected.discard(s)
+-        self._refresh_stage()
+-        self.page.update()
+\ No newline at end of file
+diff --git a/main.py b/main.py
+index c4df3eb..6569c4d 100644
+--- a/main.py
++++ b/main.py
+@@ -6,7 +6,7 @@ main.py — MoneyBook 主入口
+   2. 应用外壳：M2 皮肤/背景 + 底部导航（NAV_ITEMS 注册的页面 + 工具箱面板）
+      + 金色「＋ 记一笔」快捷入口
+   3. 页面缓存 + on_show 刷新；NAV_ITEMS 注册契约不变
+-  4. 按设置加载悬浮文件中转小窗（主应用内组件）
++  4. 按设置经 PySide6 宿主加载悬浮文件中转小窗（panels/file_shelf.py）
+ 
+ 底部导航实现在 ui/nav.py；皮肤 token 见 ui/skin.py。
+ M3：密码本自动锁（闲置 / 锁屏 / 休眠恢复）与复制后剪贴板清除在这里接线。
+@@ -22,9 +22,9 @@ import db
+ import settings
+ from pages import dashboard, ledger, inventory, bookmarks, secrets
+ from pages import settings as settings_page
+-from filepanel import FilePanel
+ from panels.hotkey_core import CANDIDATE_HOTKEYS
+-from services import clipboard_guard, panel_control, quick_entry_service
++from services import (clipboard_guard, panel_control, quick_entry_service,
++                      shelf_service)
+ from services.secrets_session import AutoLockMonitor
+ from services.secrets_session import session as secrets_session
+ from ui import components
+@@ -87,10 +87,9 @@ def main(page: ft.Page):
+         padding=ft.padding.only(left=32, right=32, top=24, bottom=0),
+     )
+ 
+-    # 悬浮小窗实例（可空）
+-    panel = None
++    # 悬浮小窗由 PySide6 宿主承载（panels/file_shelf.py），主程序只发命令/收事件
+ 
+-    # ---- M3：全局热键快速记账（宿主进程事件经队列回到 Flet 主线程）----
++    # ---- M3：全局热键快速记账 + 悬浮文件中转小窗（同一宿主进程，经队列回 Flet 主线程）----
+     quick_entry_events = queue.Queue()
+     quick_host = panel_control.PanelHostControl(
+         on_event=lambda msg: quick_entry_events.put(("event", msg)),
+@@ -117,6 +116,8 @@ def main(page: ft.Page):
+         page.update()
+         if hasattr(mod, "on_show"):
+             mod.on_show(page)
++        if quick_host.running:              # 设置页改动后回到其它页时刷新小窗配置
++            page.run_task(refresh_shelf_config)
+         if focus and hasattr(mod, "focus_amount"):
+             mod.focus_amount(page)
+ 
+@@ -127,16 +128,10 @@ def main(page: ft.Page):
+         if hasattr(ledger, "focus_amount"):
+             ledger.focus_amount(page)
+ 
+-    # ---- 悬浮小窗开关 ----
++    # ---- 悬浮小窗开关（切到宿主：shelf_show / shelf_hide）----
+     def toggle_panel(e=None):
+-        nonlocal panel
+-        on = not settings.panel_enabled()
+-        settings.set_panel_enabled(on)
+-        if on and panel is None:
+-            panel = FilePanel(page)
+-            panel.show()
+-        elif panel is not None:
+-            panel.toggle()
++        settings.set_panel_enabled(not settings.panel_enabled())
++        page.run_task(apply_panel_state)
+         if quick.visible:                   # 面板开着时同步行尾「开 / 关」
+             quick.content = panel_body()
+             page.update()
+@@ -168,7 +163,12 @@ def main(page: ft.Page):
+         refresh_tool_panel()
+ 
+     async def stop_quick_host():
+-        await asyncio.to_thread(quick_host.stop)
++        if settings.panel_enabled():
++            # 小窗还开着：只停热键，宿主进程留着
++            await asyncio.to_thread(
++                quick_host.send, {"type": "set_hotkey_enabled", "enabled": False})
++        else:
++            await asyncio.to_thread(quick_host.stop)
+         refresh_tool_panel()
+ 
+     def toggle_quick_entry(e=None):
+@@ -177,6 +177,55 @@ def main(page: ft.Page):
+         refresh_tool_panel()
+         page.run_task(start_quick_host if on else stop_quick_host)
+ 
++    # ---- 悬浮小窗：位置记忆 / 配置下发 / 显隐 ----
++    def panel_rect():
++        pos = settings.panel_pos()
++        return {"x": pos[0], "y": pos[1]} if pos else None
++
++    def push_shelf_config():
++        return quick_host.push_shelf_config(panel_rect(), host_theme_mode())
++
++    async def refresh_shelf_config():
++        if quick_host.running:
++            await asyncio.to_thread(push_shelf_config)
++
++    async def apply_panel_state():
++        """按设置显示 / 隐藏小窗；需要时拉起宿主（不因此注册全局热键）。"""
++        on = settings.panel_enabled()
++        if not quick_host.running:
++            if not on:
++                refresh_tool_panel()
++                return
++            result = await asyncio.to_thread(
++                quick_host.start,
++                settings.quick_hotkey() if settings.quick_entry_enabled() else None,
++                settings.quick_entry_enabled())
++            if not result.get("ok"):
++                settings.set_panel_enabled(False)
++                components.toast(page, "小窗未开启：%s" % (result.get("error") or "宿主不可用"),
++                                 kind="error")
++                refresh_tool_panel()
++                return
++            quick_host.send({"type": "set_theme", "mode": host_theme_mode()})
++        await asyncio.to_thread(push_shelf_config)
++        quick_host.send({"type": "shelf_show" if on else "shelf_hide"})
++        refresh_tool_panel()
++
++    async def apply_drop(msg):
++        """宿主拖入 → 归档落地 → 回执（工作线程，避免大文件复制卡住 UI）。"""
++        reply = await asyncio.to_thread(shelf_service.handle_drop, msg)
++        payload = {"type": "archive_result", "request_id": msg.get("request_id")}
++        payload.update(reply)
++        quick_host.send(payload)
++        if reply.get("ok"):
++            components.toast(page, reply.get("message") or "已归档")
++            for key, mod in (("bookmarks", bookmarks), ("inventory", inventory),
++                             ("dashboard", dashboard)):
++                if key in cache and hasattr(mod, "on_show"):
++                    mod.on_show(page)
++        else:
++            components.toast(page, reply.get("error") or "归档失败", kind="error")
++
+     def handle_quick_event(msg):
+         """宿主事件（已回到 Flet 主线程）。"""
+         typ = msg.get("type")
+@@ -208,7 +257,20 @@ def main(page: ft.Page):
+                 components.toast(
+                     page, "快速记账热键不可用：%s"
+                     % (msg.get("hotkey_error") or "被其他程序占用"), kind="error")
++            page.run_task(refresh_shelf_config)
+             refresh_tool_panel()
++        elif typ == "drop_received":
++            page.run_task(apply_drop, msg)
++        elif typ == "geometry_changed" and msg.get("window") == "file_shelf":
++            try:
++                settings.set_panel_pos(int(msg.get("x")), int(msg.get("y")))
++            except (TypeError, ValueError):
++                pass
++        elif typ == "shelf_visibility":
++            visible = bool(msg.get("visible"))
++            if settings.panel_enabled() != visible:
++                settings.set_panel_enabled(visible)
++                refresh_tool_panel()
+ 
+     def handle_quick_status(msg):
+         typ = msg.get("type")
+@@ -450,15 +512,12 @@ def main(page: ft.Page):
+     # ---- 默认页 ----
+     switch(NAV_ITEMS[0][0])
+ 
+-    # ---- M3：宿主事件轮询 + 按设置启动快速记账 ----
++    # ---- M3：宿主事件轮询 + 按设置启动快速记账 / 悬浮小窗 ----
+     page.run_task(quick_entry_loop)
+     if settings.quick_entry_enabled():
+         page.run_task(start_quick_host)
+-
+-    # ---- 若设置里小窗已开启，加载小窗（随主应用启动）----
+     if settings.panel_enabled():
+-        panel = FilePanel(page)
+-        panel.show()
++        page.run_task(apply_panel_state)
+ 
+     # ---- M3：自动锁轮询（闲置 / 锁屏 / 休眠恢复）----
+     monitor = AutoLockMonitor()
+diff --git a/panels/file_shelf.py b/panels/file_shelf.py
+new file mode 100644
+index 0000000..9c2e131
+--- /dev/null
++++ b/panels/file_shelf.py
+@@ -0,0 +1,561 @@
++"""
++panels/file_shelf.py — 悬浮文件中转小窗（PySide6 宿主，多窗口协议的一员）
++
++取代 M1–M3 期间的 Flet 浮层 `filepanel.py`（Flet 0.24.1 拿不到系统拖入事件）：
++  - 无边框、置顶、可拖动、松手吸附屏幕边缘、位置经 `geometry_changed` 回主程序记忆；
++  - 拖入文件 → 本地用 `services.drop_rules`（纯逻辑）即时判定 → 确认卡 → 发 `drop_received`；
++  - 复制、SHA 校验、写库、整批撤销全部在主程序（`services/shelf_service` / `archive`），
++    本文件**零数据库依赖**，只认主程序下发的 `shelf_config`（归档开关、体积上限、库存物品清单）。
++
++协议（与 panels/host.py 一起构成多窗口）：
++  主 → 宿主：shelf_show / shelf_hide / shelf_toggle / shelf_config / archive_result
++  宿主 → 主：drop_received {request_id, paths, kind, item_id}
++            geometry_changed {window:"file_shelf", x, y, w, h, edge}
++            shelf_visibility {visible}
++
++图形部分需 Windows 真机确认（Linux 容器缺 libEGL，QApplication 起不来）；
++吸附几何在 `panels/shelf_geometry.py`、拖入规则在 `services/drop_rules.py`，均有单测。
++"""
++
++from __future__ import annotations
++
++import uuid
++
++from PySide6.QtCore import Qt, QTimer, Signal
++from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPainterPath, QPen
++from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
++                               QPushButton, QVBoxLayout, QWidget)
++
++from panels import shelf_geometry as geo
++from panels.style import palette
++from services import drop_rules
++
++RESULT_MS = 4000            # 结果停留时间，之后回到待拖入状态
++RADIUS = 14
++MAX_FILE_LINES = 4
++MB = 1024 * 1024
++
++
++class FileShelfWindow(QWidget):
++    """悬浮文件中转小窗：宿主里的第二个窗口（第一个是快速记账输入条）。"""
++
++    drop_received = Signal(dict)
++    geometry_changed = Signal(dict)
++    visibility_changed = Signal(bool)
++
++    def __init__(self, mode="dark", parent=None):
++        super().__init__(parent)
++        self.colors = palette(mode)
++        self._archive = {
++            "enabled": False, "ask_before": True, "mode": "copy",
++            "max_file_bytes": 200 * MB, "max_batch_bytes": 1024 * MB,
++            "duplicate_check": True,
++        }
++        self._inventory = []
++        self._target_kind = drop_rules.TARGET_BOOKMARK
++        self._target_item = None
++        self._checked = None
++        self._pending = None
++        self._placed = False
++        self._dragging = False
++        self._press_pos = None
++        self._press_win = None
++        self._drag_started = False
++
++        self.setWindowFlags(
++            Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
++        self.setAttribute(Qt.WA_TranslucentBackground, True)
++        self.setAcceptDrops(True)
++        self.setFixedSize(geo.PANEL_W, geo.PANEL_H)
++        self.setWindowTitle("MoneyBook 文件中转")
++
++        self._result_timer = QTimer(self)
++        self._result_timer.setSingleShot(True)
++        self._result_timer.timeout.connect(self._reset_state)
++
++        self._build()
++        self._apply_style()
++        self._reset_state()
++
++    # -----------------------------------------------------------
++    # 构建
++    # -----------------------------------------------------------
++    def _build(self):
++        root = QVBoxLayout(self)
++        root.setContentsMargins(14, 12, 14, 12)
++        root.setSpacing(8)
++
++        header = QHBoxLayout()
++        header.setSpacing(6)
++        self.icon = QLabel("▤", self)
++        self.title = QLabel("文件中转", self)
++        self.status = QLabel("", self)
++        self.close_btn = QPushButton("×", self)
++        self.close_btn.setFixedSize(20, 20)
++        self.close_btn.setCursor(Qt.PointingHandCursor)
++        self.close_btn.clicked.connect(self.hide_shelf)
++        for widget in (self.icon, self.title, self.status):
++            widget.setAttribute(Qt.WA_TransparentForMouseEvents, True)
++        header.addWidget(self.icon)
++        header.addWidget(self.title)
++        header.addStretch(1)
++        header.addWidget(self.status)
++        header.addSpacing(4)
++        header.addWidget(self.close_btn)
++        root.addLayout(header)
++
++        self.divider = QFrame(self)
++        self.divider.setFixedHeight(1)
++        root.addWidget(self.divider)
++
++        self.zone = QWidget(self)
++        zone_layout = QVBoxLayout(self.zone)
++        zone_layout.setContentsMargins(12, 12, 12, 12)
++        zone_layout.setSpacing(6)
++        self.zone_text = QLabel("", self.zone)
++        self.zone_text.setWordWrap(True)
++        self.zone_text.setAlignment(Qt.AlignCenter)
++        self.zone_text.setAttribute(Qt.WA_TransparentForMouseEvents, True)
++        self.list_label = QLabel("", self.zone)
++        self.list_label.setWordWrap(True)
++        self.list_label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
++        self.list_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
++        zone_layout.addStretch(1)
++        zone_layout.addWidget(self.zone_text)
++        zone_layout.addWidget(self.list_label)
++        zone_layout.addStretch(1)
++        root.addWidget(self.zone, 1)
++
++        target_row = QHBoxLayout()
++        target_row.setSpacing(6)
++        self.target_label = QLabel("", self)
++        self.target_btn = QPushButton("改目标", self)
++        self.target_btn.setCursor(Qt.PointingHandCursor)
++        self.target_btn.clicked.connect(self._cycle_target)
++        target_row.addWidget(self.target_label, 1)
++        target_row.addWidget(self.target_btn)
++        root.addLayout(target_row)
++
++        self.hint = QLabel("", self)
++        self.hint.setWordWrap(True)
++        root.addWidget(self.hint)
++
++        self.action_btn = QPushButton("归档", self)
++        self.action_btn.setFixedHeight(34)
++        self.action_btn.setCursor(Qt.PointingHandCursor)
++        self.action_btn.clicked.connect(self._commit_pending)
++        root.addWidget(self.action_btn)
++
++    def _apply_style(self):
++        c = self.colors
++        self.title.setStyleSheet(
++            "QLabel { color: %s; font-size: 13px; font-weight: 700; }" % c["text"])
++        self.icon.setStyleSheet("QLabel { color: %s; font-size: 13px; }" % c["accent"])
++        self.status.setStyleSheet("QLabel { color: %s; font-size: 10px; }" % c["text3"])
++        self.close_btn.setStyleSheet(
++            "QPushButton { border: none; background: transparent; color: %s;"
++            " font-size: 14px; } QPushButton:hover { color: %s; }"
++            % (c["text3"], c["text"]))
++        self.divider.setStyleSheet("QFrame { background: %s; border: none; }" % c["line"])
++        self.zone.setStyleSheet(
++            "QWidget { background: %s; border: 1px solid %s; border-radius: 10px; }"
++            % (c["surface2"], c["line"]))
++        self.zone_text.setStyleSheet(
++            "QLabel { color: %s; font-size: 12px; border: none; background: transparent; }"
++            % c["text2"])
++        self.list_label.setStyleSheet(
++            "QLabel { color: %s; font-size: 11px; border: none; background: transparent; }"
++            % c["text3"])
++        self.target_label.setStyleSheet(
++            "QLabel { color: %s; font-size: 11px; }" % c["text2"])
++        self.target_btn.setStyleSheet(
++            "QPushButton { border: 1px solid %s; border-radius: 8px; padding: 4px 8px;"
++            " color: %s; font-size: 11px; background: transparent; }"
++            " QPushButton:disabled { color: %s; border-color: %s; }"
++            % (c["line"], c["text2"], c["text3"], c["line"]))
++        self.hint.setStyleSheet("QLabel { color: %s; font-size: 10px; }" % c["text3"])
++        self.action_btn.setStyleSheet(
++            "QPushButton { background: %s; color: %s; border: none; border-radius: 17px;"
++            " font-size: 12px; font-weight: 600; }"
++            " QPushButton:disabled { background: %s; color: %s; }"
++            % (c["accent"], c["on_accent"], c["surface2"], c["text3"]))
++        self.update()
++
++    def set_theme(self, mode="dark"):
++        self.colors = palette(mode)
++        self._apply_style()
++
++    def paintEvent(self, _event):
++        c = self.colors
++        painter = QPainter(self)
++        painter.setRenderHint(QPainter.Antialiasing, True)
++        rect = self.rect().adjusted(1, 1, -1, -1)
++        path = QPainterPath()
++        path.addRoundedRect(rect, RADIUS, RADIUS)
++        painter.fillPath(path, QColor(c["surface"]))
++        if self._dragging:
++            border = c["danger_line"] if self._all_blocked() else c["accent"]
++            width = 2
++        else:
++            border = c["line"]
++            width = 1
++        painter.setPen(QPen(QColor(border), width))
++        painter.drawPath(path)
++        painter.end()
++
++    # -----------------------------------------------------------
++    # 主程序下发的配置
++    # -----------------------------------------------------------
++    def apply_config(self, config):
++        data = dict(config or {})
++        archive_cfg = data.get("archive") or {}
++        self._archive = {
++            "enabled": bool(archive_cfg.get("enabled")),
++            "ask_before": bool(archive_cfg.get("ask_before", True)),
++            "mode": str(archive_cfg.get("mode") or "copy"),
++            "max_file_bytes": max(1, int(archive_cfg.get("max_file_mb") or 200)) * MB,
++            "max_batch_bytes": max(1, int(archive_cfg.get("max_batch_mb") or 1024)) * MB,
++            "duplicate_check": bool(archive_cfg.get("duplicate_check", True)),
++        }
++        items = []
++        for row in data.get("inventory_items") or []:
++            try:
++                items.append((int(row.get("id")), str(row.get("name") or "未命名")))
++            except (TypeError, ValueError, AttributeError):
++                continue
++        self._inventory = items
++        self._target_kind = drop_rules.TARGET_BOOKMARK
++        self._target_item = None
++        self.set_theme(data.get("theme") or "dark")
++
++        rect = data.get("rect") or None
++        if rect:
++            try:
++                saved = (int(rect["x"]), int(rect["y"]))
++            except (KeyError, TypeError, ValueError):
++                saved = None
++            if saved is not None:
++                x, y = geo.restore(saved, self.width(), self.height(), self.screen_areas())
++                self.move(x, y)
++                self._placed = True
++        self._reset_state()
++
++    # -----------------------------------------------------------
++    # 显示 / 隐藏
++    # -----------------------------------------------------------
++    def show_shelf(self):
++        if not self._placed:
++            areas = self.screen_areas() or [self.available_area()]
++            x, y = geo.default_pos(self.width(), self.height(), areas[0])
++            self.move(x, y)
++            self._placed = True
++        self.show()
++        self.raise_()
++        self.visibility_changed.emit(True)
++
++    def hide_shelf(self):
++        self._result_timer.stop()
++        self.hide()
++        self.visibility_changed.emit(False)
++
++    def toggle(self):
++        if self.isVisible():
++            self.hide_shelf()
++        else:
++            self.show_shelf()
++
++    def keyPressEvent(self, event):
++        if event.key() == Qt.Key_Escape:
++            self.hide_shelf()
++            return
++        super().keyPressEvent(event)
++
++    # -----------------------------------------------------------
++    # 屏幕几何
++    # -----------------------------------------------------------
++    def screen_areas(self):
++        areas = []
++        for screen in QGuiApplication.screens():
++            box = screen.availableGeometry()
++            areas.append((box.x(), box.y(), box.width(), box.height()))
++        return areas
++
++    def available_area(self):
++        screen = (QGuiApplication.screenAt(self.frameGeometry().center())
++                  or QGuiApplication.primaryScreen())
++        box = screen.availableGeometry()
++        return (box.x(), box.y(), box.width(), box.height())
++
++    # -----------------------------------------------------------
++    # 拖动与吸附（真实磁吸：松手时按最近边缘吸附）
++    # -----------------------------------------------------------
++    def mousePressEvent(self, event):
++        if event.button() != Qt.LeftButton:
++            return super().mousePressEvent(event)
++        self._press_pos = event.globalPosition().toPoint()
++        self._press_win = (self.x(), self.y())
++        self._drag_started = False
++        event.accept()
++
++    def mouseMoveEvent(self, event):
++        if self._press_pos is None:
++            return super().mouseMoveEvent(event)
++        point = event.globalPosition().toPoint()
++        if not self._drag_started:
++            if ((point - self._press_pos).manhattanLength()
++                    < QApplication.startDragDistance()):
++                return
++            self._drag_started = True
++        self.move(self._press_win[0] + point.x() - self._press_pos.x(),
++                  self._press_win[1] + point.y() - self._press_pos.y())
++        event.accept()
++
++    def mouseReleaseEvent(self, event):
++        if event.button() != Qt.LeftButton:
++            return super().mouseReleaseEvent(event)
++        dragged = self._drag_started
++        self._press_pos = None
++        self._press_win = None
++        self._drag_started = False
++        if dragged:
++            self._snap_and_report()
++        event.accept()
++
++    def _snap_and_report(self):
++        x, y, edge = geo.snap(self.x(), self.y(), self.width(), self.height(),
++                              self.available_area())
++        self.move(x, y)
++        self.geometry_changed.emit({
++            "x": int(x), "y": int(y),
++            "w": int(self.width()), "h": int(self.height()),
++            "edge": geo.normalize_edge(edge),
++        })
++
++    # -----------------------------------------------------------
++    # 拖入
++    # -----------------------------------------------------------
++    def dragEnterEvent(self, event):
++        paths = self._paths_of(event.mimeData())
++        if not paths:
++            event.ignore()
++            return
++        if not self._archive["enabled"]:
++            self._dragging = False
++            self.zone_text.setText("拖入归档已关闭\n设置 → 拖入归档 → 启用")
++            self.list_label.setText("")
++            self.hint.setText("")
++            event.ignore()
++            return
++        self._dragging = True
++        self._preview(paths)
++        event.acceptProposedAction()
++
++    def dragMoveEvent(self, event):
++        if self._archive["enabled"]:
++            event.acceptProposedAction()
++        else:
++            event.ignore()
++
++    def dragLeaveEvent(self, _event):
++        self._dragging = False
++        self._reset_state()
++
++    def dropEvent(self, event):
++        self._dragging = False
++        paths = self._paths_of(event.mimeData())
++        if not paths:
++            self._reset_state()
++            return
++        event.acceptProposedAction()
++        if not self._archive["enabled"]:
++            self._show_error("拖入归档已关闭：设置 → 拖入归档")
++            return
++        checked = self._classify(paths)
++        if not checked["accepted"]:
++            reason = (checked["blocked"][0]["reason"] if checked["blocked"]
++                      else drop_rules.REASON_EMPTY)
++            self._show_error(reason)
++            return
++        self._checked = checked
++        self._reset_target()
++        if self._archive["ask_before"]:
++            self._show_confirm(checked)
++        else:
++            self._commit([f["path"] for f in checked["accepted"]])
++
++    def _paths_of(self, mime):
++        if mime is None or not mime.hasUrls():
++            return []
++        raw = [url.toLocalFile() for url in mime.urls() if url.isLocalFile()]
++        return drop_rules.dedupe_paths(raw)
++
++    def _classify(self, paths):
++        return drop_rules.classify_many(
++            paths, self._archive["max_file_bytes"], self._archive["max_batch_bytes"])
++
++    def _all_blocked(self):
++        return bool(self._checked and not self._checked["accepted"])
++
++    # -----------------------------------------------------------
++    # 状态切换
++    # -----------------------------------------------------------
++    def _reset_state(self):
++        self._result_timer.stop()
++        self._dragging = False
++        self._checked = None
++        self._pending = None
++        self.status.setText("")
++        self.list_label.setText("")
++        self.target_label.hide()
++        self.target_btn.hide()
++        self.action_btn.hide()
++        self.hint.setText("")
++        if not self._archive["enabled"]:
++            self.zone_text.setText("拖入归档已关闭\n设置 → 拖入归档 → 启用")
++        elif self._archive["ask_before"]:
++            self.zone_text.setText("把文件拖到这里\n松手后确认归档目标")
++        else:
++            self.zone_text.setText("把文件拖到这里\n文档 / 压缩包自动归到收藏夹")
++        self.update()
++
++    def _preview(self, paths):
++        checked = self._classify(paths)
++        self._checked = checked
++        self.list_label.setText(self._file_lines(checked))
++        if not checked["accepted"]:
++            self.zone_text.setText("不支持直接归档\n%s"
++                                   % (checked["blocked"][0]["reason"]
++                                      if checked["blocked"] else ""))
++            self.target_label.hide()
++            self.target_btn.hide()
++            self.action_btn.hide()
++        else:
++            self.zone_text.setText("松手归档\n归到 %s" % self._target_text())
++            self.target_label.setText("归到 %s" % self._target_text())
++            self.target_label.show()
++            self.target_btn.setEnabled(bool(self._inventory))
++            self.target_btn.show()
++            self.action_btn.hide()
++        self.hint.setText(checked["summary"])
++        self.update()
++
++    def _show_confirm(self, checked):
++        self.zone_text.setText("确认归档")
++        self.list_label.setText(self._file_lines(checked))
++        self.target_label.setText("归到 %s" % self._target_text())
++        self.target_label.show()
++        self.target_btn.setEnabled(bool(self._inventory))
++        self.target_btn.show()
++        self.action_btn.setText("归档 %d 个" % checked["accepted_count"])
++        self.action_btn.setEnabled(True)
++        self.action_btn.show()
++        extra = " · %d 个将被跳过" % checked["blocked_count"] if checked["blocked_count"] else ""
++        self.hint.setText("%s · 源文件保留%s" % (checked["summary"], extra))
++        self.update()
++
++    def _show_error(self, text):
++        self._checked = None
++        self._pending = None
++        self.zone_text.setText(text)
++        self.list_label.setText("")
++        self.target_label.hide()
++        self.target_btn.hide()
++        self.action_btn.hide()
++        self.hint.setText("源文件未改动")
++        self.status.setText("失败")
++        self._result_timer.start(RESULT_MS)
++        self.update()
++
++    def _file_lines(self, checked):
++        files = checked["files"]
++        lines = ["%s · %s" % (f["name"], drop_rules.format_size(f["size"]))
++                 for f in files[:MAX_FILE_LINES]]
++        if len(files) > MAX_FILE_LINES:
++            lines.append("＋%d 个" % (len(files) - MAX_FILE_LINES))
++        return "\n".join(lines)
++
++    # -----------------------------------------------------------
++    # 目标选择
++    # -----------------------------------------------------------
++    def _reset_target(self):
++        self._target_kind = drop_rules.TARGET_BOOKMARK
++        self._target_item = None
++
++    def _cycle_target(self):
++        """收藏夹 ↔ 库存物品轮换；没有库存物品时只有收藏夹一个选项。"""
++        options = [(drop_rules.TARGET_BOOKMARK, None)]
++        options += [(drop_rules.TARGET_INVENTORY, item_id) for item_id, _ in self._inventory]
++        current = (self._target_kind, self._target_item)
++        try:
++            index = options.index(current)
++        except ValueError:
++            index = 0
++        kind, item_id = options[(index + 1) % len(options)]
++        self._target_kind, self._target_item = kind, item_id
++        self.target_label.setText("归到 %s" % self._target_text())
++        if self._checked:
++            self.hint.setText("%s · 源文件保留" % self._checked["summary"])
++        self.update()
++
++    def _target_text(self):
++        if self._target_kind == drop_rules.TARGET_INVENTORY:
++            for item_id, name in self._inventory:
++                if item_id == self._target_item:
++                    return "库存 · %s" % name
++            return "库存附件"
++        return "收藏夹 · 文件"
++
++    # -----------------------------------------------------------
++    # 提交 / 回执
++    # -----------------------------------------------------------
++    def _commit_pending(self):
++        if not self._checked:
++            return
++        paths = [f["path"] for f in self._checked["accepted"]]
++        self._commit(paths)
++
++    def _commit(self, paths):
++        if not paths:
++            return
++        request_id = uuid.uuid4().hex
++        self._pending = {"request_id": request_id, "count": len(paths)}
++        self.zone_text.setText("归档中…")
++        self.list_label.setText("")
++        self.target_label.hide()
++        self.target_btn.hide()
++        self.action_btn.setEnabled(False)
++        self.action_btn.hide()
++        self.hint.setText("正在复制校验，源文件不改动")
++        self.update()
++        self.drop_received.emit({
++            "request_id": request_id,
++            "paths": list(paths),
++            "kind": self._target_kind,
++            "item_id": self._target_item,
++        })
++
++    def on_archive_result(self, message):
++        """主程序回执（archive_result）：只认当前请求，过期回执不覆盖新状态。"""
++        message = message if isinstance(message, dict) else {}
++        pending = self._pending
++        if pending and message.get("request_id") not in (None, pending["request_id"]):
++            return
++        self._pending = None
++        self._checked = None
++        self._drag_started = False
++        ok = bool(message.get("ok"))
++        text = str(message.get("message") or message.get("error")
++                   or ("已归档" if ok else "没归档成功"))
++        self.zone_text.setText(text)
++        self.list_label.setText("")
++        self.target_label.hide()
++        self.target_btn.hide()
++        self.action_btn.setEnabled(True)
++        self.action_btn.hide()
++        self.hint.setText("可整批撤销（归档记录）" if ok else "源文件未改动")
++        self.status.setText("已完成" if ok else "失败")
++        self.status.setStyleSheet(
++            "QLabel { color: %s; font-size: 10px; }"
++            % (self.colors["accent"] if ok else self.colors["danger"]))
++        self._result_timer.start(RESULT_MS)
++        self.update()
+diff --git a/panels/host.py b/panels/host.py
+index e43b048..6827ff0 100644
+--- a/panels/host.py
++++ b/panels/host.py
+@@ -3,10 +3,13 @@ panels/host.py — MoneyBook 原生宿主入口（PySide6，一进程多窗，
+ 
+ ADR-013 §3.3 / §9.1：
+   - 不 import db、不打开 SQLite；几何、分类、账户全部由主程序推送；
++  - 一进程多窗：快速记账输入条 + 悬浮文件中转小窗（file_shelf）共用一条 IPC；
+   - 主 → 宿主：show / hide / toggle / set_context / set_theme / set_hotkey /
+-    test_hotkey / set_hotkey_enabled / entry_result / ping / shutdown
++    test_hotkey / set_hotkey_enabled / entry_result / shelf_show / shelf_hide /
++    shelf_toggle / shelf_config / archive_result / ping / shutdown
+   - 宿主 → 主：host_ready / hotkey_pressed / hotkey_conflict / hotkey_result /
+-    hotkey_test / quick_entry_submit / quick_entry_dismissed / host_exiting
++    hotkey_test / quick_entry_submit / quick_entry_dismissed / drop_received /
++    geometry_changed / shelf_visibility / host_exiting
+   - 启动参数 --data-dir 与 --db 必须自洽，否则拒绝启动（防两个库）。
+ 
+ 启动（开发态）：
+@@ -31,6 +34,7 @@ if ROOT not in sys.path:
+ from PySide6.QtCore import QObject, QTimer, Signal
+ from PySide6.QtWidgets import QApplication
+ 
++from panels.file_shelf import FileShelfWindow
+ from panels.host_args import validate as validate_host_args
+ from panels.hotkey import (HOTKEY_ID_MAIN, MessageWindow, NullHotkeyBackend,
+                            Win32HotkeyBackend)
+@@ -64,6 +68,12 @@ class Host(QObject):
+         self.window.dismissed.connect(
+             lambda: self._send({"type": "quick_entry_dismissed"}))
+ 
++        # 第二个窗口：悬浮文件中转小窗（拖入 + 磁吸）；同样零 DB 依赖
++        self.shelf = FileShelfWindow(mode=args.theme)
++        self.shelf.drop_received.connect(self._on_drop)
++        self.shelf.geometry_changed.connect(self._on_shelf_geometry)
++        self.shelf.visibility_changed.connect(self._on_shelf_visibility)
++
+         # 热键最后注册：唯一可能失败的能力，失败不影响输入条本身
+         self.msg_window = MessageWindow()
+         self.msg_window.hotkey_pressed.connect(self._on_hotkey)
+@@ -138,7 +148,9 @@ class Host(QObject):
+             self.window.set_context(msg.get("context") or {})
+             return
+         if typ == "set_theme":
+-            self.window.set_theme(msg.get("mode") or "dark")
++            mode = msg.get("mode") or "dark"
++            self.window.set_theme(mode)
++            self.shelf.set_theme(mode)
+             return
+         if typ == "show":
+             self.window.show_at_cursor()
+@@ -166,6 +178,21 @@ class Host(QObject):
+                 self.window.show_error(msg.get("error") or "没记上，请重试",
+                                        text=msg.get("text") or self.window.draft)
+             return
++        if typ == "shelf_show":
++            self.shelf.show_shelf()
++            return
++        if typ == "shelf_hide":
++            self.shelf.hide_shelf()
++            return
++        if typ == "shelf_toggle":
++            self.shelf.toggle()
++            return
++        if typ == "shelf_config":
++            self.shelf.apply_config(msg.get("config") or {})
++            return
++        if typ == "archive_result":
++            self.shelf.on_archive_result(msg)
++            return
+         if typ == "shutdown":
+             self._reply(msg.get("req_id"), type="host_exiting", ok=True)
+             QTimer.singleShot(30, self.app.quit)
+@@ -179,6 +206,7 @@ class Host(QObject):
+             "type": "host_ready",
+             "capabilities": {
+                 "quick_entry": True,
++                "file_shelf": True,
+                 "hotkey": bool(self.hotkey_status.get("ok")),
+             },
+             "hotkey": self.manager.current.text if self.manager.current else None,
+@@ -250,6 +278,22 @@ class Host(QObject):
+             result = {"ok": True, "registered": False, "changed": True}
+         self._reply(msg.get("req_id"), type="hotkey_result", **result)
+ 
++    # -----------------------------------------------------------
++    # 小窗事件（拖入 / 几何 / 显隐）
++    # -----------------------------------------------------------
++    def _on_drop(self, payload):
++        data = {"type": "drop_received", "ts": time.time()}
++        data.update(payload or {})
++        self._send(data)
++
++    def _on_shelf_geometry(self, payload):
++        data = {"type": "geometry_changed", "window": "file_shelf"}
++        data.update(payload or {})
++        self._send(data)
++
++    def _on_shelf_visibility(self, visible):
++        self._send({"type": "shelf_visibility", "visible": bool(visible)})
++
+     # -----------------------------------------------------------
+     # 提交
+     # -----------------------------------------------------------
+@@ -261,6 +305,10 @@ class Host(QObject):
+     # -----------------------------------------------------------
+     def _cleanup(self):
+         self._stop.set()
++        try:
++            self.shelf.hide()
++        except Exception:
++            pass
+         try:
+             if self.manager.registered and self.manager.current:
+                 self.backend.unregister(self.manager.current)
+diff --git a/panels/shelf_geometry.py b/panels/shelf_geometry.py
+new file mode 100644
+index 0000000..817c81c
+--- /dev/null
++++ b/panels/shelf_geometry.py
+@@ -0,0 +1,151 @@
++"""
++panels/shelf_geometry.py — 悬浮文件中转小窗的几何计算（纯函数，不依赖 Qt / db / settings）
++
++为什么单独一层：拖动吸附是宿主里唯一「一旦写错就要真机反复试」的部分，
++把它压成无副作用的函数后，Linux 单测即可覆盖：
++  - 松手时的边判定：窗口边距屏幕可用边 ≤ `EDGE_SNAP` 即吸附（取最近的一条边）；
++  - 吸附后距边留 `EDGE_GAP`（给投影留空隙，与设计稿展开态「距边 8」一致）；
++  - 任何情况下都夹回可用区，避免窗口跑到屏幕外找不回来；
++  - 位置记忆恢复：多屏拔插 / 改分辨率后夹回最近的可见区。
++
++坐标一律是 Qt 的逻辑像素、屏幕可用区（扣除任务栏）为 `(x, y, w, h)`，
++右/下边界按 `x + w` / `y + h` 计算。
++
++参照（未合并）m4/widget 的 `panels/geometry.py`：那里是 240×316 三卡小部件，
++带折叠/展开与 WorkerW 挂载；本小窗固定 300×380、不折叠，因此只保留
++「贴边 + 夹取 + 多屏夹回」这一段，不引入其折叠模型。
++"""
++
++from __future__ import annotations
++
++# 小窗尺寸（沿用 filepanel.py 的 300×380，与设计稿 §5.2 确认卡尺寸一致）
++PANEL_W = 300
++PANEL_H = 380
++
++EDGE_SNAP = 24          # 松手时距屏幕边 ≤ 24px 即吸附（沿用 EDGE_SNAP）
++EDGE_GAP = 8            # 吸附后与屏幕边留 8px（投影空间）
++DEFAULT_TOP = 80        # 首次出现：右上角，距顶 80px
++
++EDGE_LEFT = "left"
++EDGE_RIGHT = "right"
++EDGE_TOP = "top"
++EDGE_BOTTOM = "bottom"
++EDGE_NONE = "none"
++EDGE_SIDES = (EDGE_LEFT, EDGE_RIGHT, EDGE_TOP, EDGE_BOTTOM)
++
++
++def normalize_edge(value) -> str:
++    return value if value in EDGE_SIDES else EDGE_NONE
++
++
++def is_valid_area(area) -> bool:
++    try:
++        _, _, w, h = area
++        return int(w) > 0 and int(h) > 0
++    except (TypeError, ValueError):
++        return False
++
++
++def clamp(x, y, w, h, area):
++    """把窗口左上角夹进可用区；窗口比可用区还大时贴左上（宁可裁掉也不飞出屏幕）。"""
++    if not is_valid_area(area):
++        return int(x), int(y)
++    ax, ay, aw, ah = (int(v) for v in area)
++    max_x = ax + aw - int(w)
++    max_y = ay + ah - int(h)
++    cx = ax if max_x < ax else max(ax, min(int(x), max_x))
++    cy = ay if max_y < ay else max(ay, min(int(y), max_y))
++    return int(cx), int(cy)
++
++
++def snap(x, y, w, h, area, threshold=EDGE_SNAP, gap=EDGE_GAP):
++    """松手吸附：返回 (x, y, edge)。
++
++    判定口径：四条边里距可用区边界最近、且 ≤ threshold 的那条；
++    平局优先级 左 → 右 → 上 → 下（与视觉上「先贴竖边」一致）。
++    未命中阈值时只做夹取，edge 为 none。
++    """
++    x, y, w, h = int(x), int(y), int(w), int(h)
++    if not is_valid_area(area):
++        return x, y, EDGE_NONE
++    ax, ay, aw, ah = (int(v) for v in area)
++
++    distances = (
++        (EDGE_LEFT, x - ax),
++        (EDGE_RIGHT, (ax + aw) - (x + w)),
++        (EDGE_TOP, y - ay),
++        (EDGE_BOTTOM, (ay + ah) - (y + h)),
++    )
++    edge = EDGE_NONE
++    best = None
++    for name, distance in distances:
++        if distance <= int(threshold) and (best is None or distance < best[1]):
++            best = (name, distance)
++    if best is not None:
++        edge = best[0]
++
++    if edge == EDGE_LEFT:
++        x = ax + int(gap)
++    elif edge == EDGE_RIGHT:
++        x = ax + aw - w - int(gap)
++    elif edge == EDGE_TOP:
++        y = ay + int(gap)
++    elif edge == EDGE_BOTTOM:
++        y = ay + ah - h - int(gap)
++
++    nx, ny = clamp(x, y, w, h, area)
++    return nx, ny, edge
++
++
++def default_pos(w, h, area, gap=EDGE_GAP, top=DEFAULT_TOP):
++    """首次出现的位置：右上角往下 80px；夹回可用区。"""
++    if not is_valid_area(area):
++        return 0, int(top)
++    ax, ay, aw, ah = (int(v) for v in area)
++    x = ax + aw - int(w) - int(gap)
++    y = ay + int(top)
++    return clamp(x, y, w, h, area)
++
++
++def intersect_area(a, b) -> int:
++    ax, ay, aw, ah = (int(v) for v in a)
++    bx, by, bw, bh = (int(v) for v in b)
++    left, top = max(ax, bx), max(ay, by)
++    right, bottom = min(ax + aw, bx + bw), min(ay + ah, by + bh)
++    if right <= left or bottom <= top:
++        return 0
++    return (right - left) * (bottom - top)
++
++
++def best_area(x, y, w, h, areas):
++    """挑与窗口交集面积最大的可用区；都不相交返回 None（多屏拔插后的回退）。"""
++    best = None
++    for area in areas or ():
++        if not is_valid_area(area):
++            continue
++        overlap = intersect_area((x, y, w, h), area)
++        if overlap <= 0:
++            continue
++        if best is None or overlap > best[1]:
++            best = (area, overlap)
++    return best[0] if best else None
++
++
++def restore(saved, w, h, areas, gap=EDGE_GAP, top=DEFAULT_TOP):
++    """位置记忆恢复：返回 (x, y)。
++
++    - 没存过位置 / 存的不是两个整数 → 第一块屏右上角；
++    - 存的坐标仍在某块屏上 → 夹进那块屏的可用区；
++    - 完全不在任何屏上（拔掉显示器、分辨率变小）→ 回退到第一块屏右上角。
++    """
++    areas = [a for a in (areas or ()) if is_valid_area(a)]
++    if not areas:
++        return int(saved[0]) if saved else 0, int(saved[1]) if saved else int(top)
++    try:
++        x, y = int(saved[0]), int(saved[1])
++    except (TypeError, IndexError, ValueError):
++        return default_pos(w, h, areas[0], gap=gap, top=top)
++    area = best_area(x, y, w, h, areas)
++    if area is None:
++        return default_pos(w, h, areas[0], gap=gap, top=top)
++    return clamp(x, y, w, h, area)
+diff --git a/services/archive.py b/services/archive.py
+index 000e1e8..89942ce 100644
+--- a/services/archive.py
++++ b/services/archive.py
+@@ -37,7 +37,7 @@ from datetime import datetime
+ 
+ import db
+ import settings
+-from services import attachments
++from services import attachments, drop_rules
+ 
+ # 归档根目录（相对 attachments/）
+ ARCHIVE_ROOT = "archive"
+@@ -49,7 +49,8 @@ MAX_FILE_BYTES = 200 * 1024 * 1024
+ MAX_BATCH_BYTES = 1024 * 1024 * 1024
+ 
+ # 拒绝直接归档的类型（需求 §12.4：提示压缩为 zip 后再拖入）
+-BLOCKED_EXTS = frozenset({".lnk", ".exe", ".bat", ".cmd", ".ps1", ".msi", ".com", ".scr"})
++# 清单由 services/drop_rules.py 统一维护，小窗的即时判定用的是同一份。
++BLOCKED_EXTS = drop_rules.BLOCKED_EXTS
+ 
+ # 文件名清洗（Windows 非法字符 + 保留名 + 超长）
+ _NAME_MAX = 120
+diff --git a/services/drop_rules.py b/services/drop_rules.py
+new file mode 100644
+index 0000000..468ecac
+--- /dev/null
++++ b/services/drop_rules.py
+@@ -0,0 +1,218 @@
++"""
++services/drop_rules.py — 拖入文件的内置分类规则（纯逻辑，零 DB / 零 GUI）
++
++需求 v1.3 §12.4「拖一下就归档」：
++  - 文档 / PDF / 表格 / 演示 / 文本 / 压缩包 → 收藏夹·文件；
++  - 图片 → 询问（库存物品 / 收藏夹）；
++  - 快捷方式 / 可执行 / 脚本（.lnk/.exe/.bat/.cmd/.ps1/.msi…）→ 拒绝，提示压缩为 zip；
++  - 文件夹 → 不支持，提示压缩为 zip；
++  - 其它未知类型 → 询问；
++  - 单文件 200MB、单次 1GB（上限由调用方按 settings 传入）。
++
++为什么单独一层：宿主（panels/）**不能 import db / settings**，而拖入的即时反馈
++（“松手归档”“不支持直接归档”）必须在宿主本地算出来；主程序收到 drop_received 后
++再用同一份规则**重新校验**，宿主说了不算。规则纯函数化后可直接单测。
++
++本模块不 import db / settings / flet / PySide6。
++"""
++
++from __future__ import annotations
++
++import os
++
++# 与 services/archive.py 共用同一份「拒绝直接归档」清单（archive 从这里取）
++BLOCKED_EXTS = frozenset({".lnk", ".exe", ".bat", ".cmd", ".ps1", ".msi", ".com", ".scr"})
++
++DOC_EXTS = frozenset({
++    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".md",
++    ".csv", ".rtf", ".odt", ".ods", ".odp", ".epub", ".mobi", ".tex",
++})
++ARCHIVE_EXTS = frozenset({".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".tgz", ".iso"})
++IMAGE_EXTS = frozenset({
++    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".heic", ".heif",
++    ".tif", ".tiff", ".svg", ".ico",
++})
++
++CATEGORY_DOCUMENT = "document"
++CATEGORY_ARCHIVE = "archive"
++CATEGORY_IMAGE = "image"
++CATEGORY_OTHER = "other"
++CATEGORY_FOLDER = "folder"
++CATEGORY_BLOCKED = "blocked"
++
++TARGET_BOOKMARK = "bookmark_file"
++TARGET_INVENTORY = "inventory_attachment"
++TARGET_ASK = "ask"
++TARGET_NONE = "none"
++
++REASON_FOLDER = "文件夹不支持直接归档，请压缩为 zip 后再拖入"
++REASON_BLOCKED = "不支持直接归档该类型，请压缩为 zip 后再拖入"
++REASON_MISSING = "文件已不在，未归档"
++REASON_EMPTY = "没有收到文件"
++
++
++# ---------------------------------------------------------------
++# 基础工具
++# ---------------------------------------------------------------
++
++def ext_of(path) -> str:
++    return os.path.splitext(os.path.basename(str(path or "")))[1].lower()
++
++
++def dedupe_paths(paths) -> list:
++    """去掉空值 / 重复路径，保持拖入顺序（Qt 一次拖入同一文件可能给多条 URL）。"""
++    if paths is None:
++        return []
++    if isinstance(paths, (str, bytes, os.PathLike)):
++        paths = [paths]
++    seen = set()
++    out = []
++    for item in paths:
++        text = os.fspath(item) if isinstance(item, os.PathLike) else str(item or "")
++        text = text.strip()
++        if not text:
++            continue
++        key = os.path.normcase(os.path.abspath(text))
++        if key in seen:
++            continue
++        seen.add(key)
++        out.append(text)
++    return out
++
++
++def format_size(num) -> str:
++    """人类可读体积：`820 B` / `46 KB` / `1.3 MB` / `1.0 GB`。"""
++    try:
++        value = float(num or 0)
++    except (TypeError, ValueError):
++        value = 0.0
++    if value < 0:
++        value = 0.0
++    if value < 1024:
++        return "%d B" % int(value)
++    if value < 1024 * 1024:
++        return "%s KB" % _trim(value / 1024.0)
++    if value < 1024 * 1024 * 1024:
++        return "%s MB" % _trim(value / (1024.0 * 1024.0))
++    return "%s GB" % _trim(value / (1024.0 * 1024.0 * 1024.0))
++
++
++def _trim(value) -> str:
++    text = "%.1f" % value
++    return text[:-2] if text.endswith(".0") else text
++
++
++def category_of(path) -> str:
++    ext = ext_of(path)
++    if ext in BLOCKED_EXTS:
++        return CATEGORY_BLOCKED
++    if ext in IMAGE_EXTS:
++        return CATEGORY_IMAGE
++    if ext in DOC_EXTS:
++        return CATEGORY_DOCUMENT
++    if ext in ARCHIVE_EXTS:
++        return CATEGORY_ARCHIVE
++    return CATEGORY_OTHER
++
++
++def target_of(category) -> str:
++    """内置规则给出的目标：文档/压缩包直接收藏夹，图片与未知类型询问。"""
++    if category in (CATEGORY_DOCUMENT, CATEGORY_ARCHIVE):
++        return TARGET_BOOKMARK
++    if category in (CATEGORY_IMAGE, CATEGORY_OTHER):
++        return TARGET_ASK
++    return TARGET_NONE
++
++
++# ---------------------------------------------------------------
++# 单个文件 / 整批
++# ---------------------------------------------------------------
++
++def classify(path, size=None, is_dir=None, max_file_bytes=None):
++    """返回单个文件的规则判定（不抛异常）。
++
++    size / is_dir 可注入，便于单测不碰文件系统；不传时读一次磁盘。
++    """
++    text = os.fspath(path) if isinstance(path, os.PathLike) else str(path or "")
++    name = os.path.basename(text) or text
++    info = {
++        "path": text,
++        "name": name,
++        "ext": ext_of(name),
++        "size": 0,
++        "category": CATEGORY_OTHER,
++        "target": TARGET_ASK,
++        "blocked": False,
++        "over_limit": False,
++        "reason": "",
++    }
++
++    if is_dir is None:
++        try:
++            is_dir = os.path.isdir(text)
++        except OSError:
++            is_dir = False
++    if is_dir:
++        info.update(category=CATEGORY_FOLDER, target=TARGET_NONE,
++                    blocked=True, reason=REASON_FOLDER)
++        return info
++
++    if size is None:
++        try:
++            size = os.path.getsize(text)
++        except OSError:
++            info.update(target=TARGET_NONE, blocked=True, reason=REASON_MISSING)
++            return info
++    try:
++        info["size"] = max(0, int(size))
++    except (TypeError, ValueError):
++        info["size"] = 0
++
++    category = category_of(name)
++    info["category"] = category
++    info["target"] = target_of(category)
++    if category == CATEGORY_BLOCKED:
++        info.update(target=TARGET_NONE, blocked=True, reason=REASON_BLOCKED)
++        return info
++
++    if max_file_bytes is not None and info["size"] > int(max_file_bytes):
++        info.update(target=TARGET_NONE, blocked=True, over_limit=True,
++                    reason="超过单文件上限 %d MB" % (int(max_file_bytes) // (1024 * 1024)))
++    return info
++
++
++def classify_many(paths, max_file_bytes=None, max_batch_bytes=None):
++    """整批判定：逐文件给规则结论，并累计单次体积上限。
++
++    返回：
++      {"files": [...], "accepted": [...], "blocked": [...],
++       "count", "accepted_count", "blocked_count", "bytes",
++       "has_ask": bool, "summary": "3 个文件 · 1.3 MB"}
++    """
++    files = []
++    used = 0
++    for path in dedupe_paths(paths):
++        info = classify(path, max_file_bytes=max_file_bytes)
++        if not info["blocked"] and max_batch_bytes is not None:
++            if used + info["size"] > int(max_batch_bytes):
++                info.update(target=TARGET_NONE, blocked=True, over_limit=True,
++                            reason="超过单次上限 %d MB"
++                            % (int(max_batch_bytes) // (1024 * 1024)))
++        if not info["blocked"]:
++            used += info["size"]
++        files.append(info)
++
++    accepted = [f for f in files if not f["blocked"]]
++    blocked = [f for f in files if f["blocked"]]
++    return {
++        "files": files,
++        "accepted": accepted,
++        "blocked": blocked,
++        "count": len(files),
++        "accepted_count": len(accepted),
++        "blocked_count": len(blocked),
++        "bytes": sum(f["size"] for f in accepted),
++        "has_ask": any(f["target"] == TARGET_ASK for f in accepted),
++        "summary": "%d 个文件 · %s" % (len(accepted), format_size(
++            sum(f["size"] for f in accepted))),
++    }
+diff --git a/services/ipc.py b/services/ipc.py
+index 77593cd..254ae08 100644
+--- a/services/ipc.py
++++ b/services/ipc.py
+@@ -28,10 +28,14 @@ HOST_COMMANDS = frozenset({
+     "show", "hide", "toggle", "shutdown", "ping",
+     "set_theme", "set_context", "set_hotkey", "test_hotkey",
+     "set_hotkey_enabled", "entry_result",
++    # 多窗口：悬浮文件中转小窗
++    "shelf_show", "shelf_hide", "shelf_toggle", "shelf_config", "archive_result",
+ })
+ HOST_EVENTS = frozenset({
+     "host_ready", "host_exiting", "hotkey_pressed", "hotkey_conflict",
+     "hotkey_result", "hotkey_test", "quick_entry_submit", "quick_entry_dismissed",
++    # 多窗口：拖入 / 几何 / 显隐
++    "drop_received", "geometry_changed", "shelf_visibility",
+     "pong", "log",
+ })
+ 
+diff --git a/services/panel_control.py b/services/panel_control.py
+index b7a2543..3dc8275 100644
+--- a/services/panel_control.py
++++ b/services/panel_control.py
+@@ -25,14 +25,18 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ HOST_SCRIPT = os.path.join(ROOT, "panels", "host.py")
+ 
+ 
+-def host_launch_command(data_dir=None, db_path=None, address=None, hotkey=None):
+-    """返回 (argv, error)。打包态优先找同目录 / 相邻目录的 MoneyBookPanels.exe。"""
++def host_launch_command(data_dir=None, db_path=None, address=None, hotkey=None,
++                        enable_hotkey=True):
++    """返回 (argv, error)。打包态优先找同目录 / 相邻目录的 MoneyBookPanels.exe。
++
++    enable_hotkey=False：只为小窗拉起宿主（不注册全局热键）。
++    """
+     data_dir = data_dir or db.DATA_DIR
+     db_path = db_path or db.DB_PATH
+     address = address or ipc.pipe_address(data_dir)
+     args = ["--data-dir", data_dir, "--db", db_path, "--pipe", address]
+-    if hotkey:
+-        args += ["--hotkey", str(hotkey), "--enable-hotkey"]
++    if enable_hotkey:
++        args += ["--hotkey", str(hotkey or settings.quick_hotkey()), "--enable-hotkey"]
+ 
+     override = os.environ.get("MONEYBOOK_PANELS_EXE")
+     if override:
+@@ -81,19 +85,20 @@ class PanelHostControl:
+             except Exception:
+                 pass
+ 
+-    def start(self, hotkey=None) -> dict:
++    def start(self, hotkey=None, enable_hotkey=True) -> dict:
+         """拉起宿主；已运行则只同步热键与上下文。"""
+         with self._lock:
+-            return self._start_locked(hotkey)
++            return self._start_locked(hotkey, enable_hotkey)
+ 
+-    def _start_locked(self, hotkey=None) -> dict:
++    def _start_locked(self, hotkey=None, enable_hotkey=True) -> dict:
+         if self.running:
+-            if hotkey:
++            if hotkey and enable_hotkey:
+                 self.client.send({"type": "set_hotkey", "hotkey": hotkey})
+             self.push_context()
+             return {"ok": True, "reused": True}
+ 
+-        argv, error = host_launch_command(hotkey=hotkey or settings.quick_hotkey())
++        argv, error = host_launch_command(
++            hotkey=hotkey or settings.quick_hotkey(), enable_hotkey=enable_hotkey)
+         if error:
+             self._status("host_unavailable", error)
+             return {"ok": False, "error": error}
+@@ -141,6 +146,23 @@ class PanelHostControl:
+             return False
+         return self.client.send({"type": "set_context", "context": context})
+ 
++    def push_shelf_config(self, rect=None, theme="dark"):
++        """下发小窗配置（位置、主题、归档设置、库存物品清单）。"""
++        if not (self.client and self.client.connected):
++            return False
++        from services import shelf_service                 # 延迟导入，避免测试副作用
++        try:
++            config = shelf_service.build_host_config(rect=rect, theme=theme)
++        except Exception:
++            return False
++        return self.client.send({"type": "shelf_config", "config": config})
++
++    def shelf_show(self) -> bool:
++        return self.send({"type": "shelf_show"})
++
++    def shelf_hide(self) -> bool:
++        return self.send({"type": "shelf_hide"})
++
+     def send(self, message: dict) -> bool:
+         if not (self.client and self.client.connected):
+             return False
+diff --git a/services/shelf_service.py b/services/shelf_service.py
+new file mode 100644
+index 0000000..5c6c88a
+--- /dev/null
++++ b/services/shelf_service.py
+@@ -0,0 +1,168 @@
++"""
++services/shelf_service.py — 主程序侧「拖一下就归档」业务（唯一写库方）
++
++ADR-013 §3.3 硬约束：宿主不碰数据库、不 import settings。悬浮小窗（panels/file_shelf.py）
++只负责“显示了什么、用户选了什么”，真正落地在这里：
++  1. build_host_config()：把归档设置、库存物品清单、小窗位置打包给宿主（shelf_config）；
++  2. validate_drop()：收到 `drop_received` 后**重新校验**（宿主说了不算）——
++     总开关、目标类型、库存物品是否存在、逐文件规则与体积上限；
++  3. handle_drop()：调用 `services/archive.archive_files()` 复制校验 + 同事务写库，
++     返回宿主可直接展示的回执（`archive_result`）与 batch_id（供整批撤销）。
++
++宿主不 import 本模块；这里 import db / settings 是安全的。
++"""
++
++from __future__ import annotations
++
++import db
++import settings
++from services import archive, drop_rules
++
++KIND_LABELS = {
++    "bookmark_file": "收藏夹 · 文件",
++    "inventory_attachment": "库存附件",
++}
++DEFAULT_KIND = "bookmark_file"
++
++
++def kind_label(kind) -> str:
++    return KIND_LABELS.get(str(kind or ""), "收藏夹 · 文件")
++
++
++def _limits():
++    return (settings.archive_max_file_mb() * 1024 * 1024,
++            settings.archive_max_batch_mb() * 1024 * 1024)
++
++
++def build_host_config(rect=None, theme="dark", inventory_limit=100) -> dict:
++    """下发给宿主的小窗配置；宿主不读库、不读 settings。"""
++    items = []
++    try:
++        for row in db.list_inventory()[:max(0, int(inventory_limit))]:
++            items.append({"id": int(row["id"]), "name": str(row.get("name") or "未命名")})
++    except Exception:                       # 库存读取失败不能挡住小窗本身
++        items = []
++    return {
++        "rect": {"x": int(rect["x"]), "y": int(rect["y"])} if rect else None,
++        "theme": str(theme or "dark"),
++        "archive": {
++            "enabled": settings.archive_enabled(),
++            "ask_before": settings.archive_ask_before(),
++            "mode": settings.archive_mode(),
++            "max_file_mb": settings.archive_max_file_mb(),
++            "max_batch_mb": settings.archive_max_batch_mb(),
++            "duplicate_check": settings.archive_duplicate_check(),
++        },
++        "inventory_items": items,
++    }
++
++
++def _fail(error):
++    return {
++        "ok": False,
++        "error": str(error or "没归档成功"),
++        "paths": [],
++        "kind": DEFAULT_KIND,
++        "item_id": None,
++        "skipped": [],
++    }
++
++
++def validate_drop(message) -> dict:
++    """校验宿主上报的拖入请求；不抛异常，失败返回 {ok: False, error}。"""
++    message = message if isinstance(message, dict) else {}
++    if not settings.archive_enabled():
++        return _fail("拖入归档已关闭：设置 → 拖入归档")
++
++    paths = drop_rules.dedupe_paths(message.get("paths"))
++    if not paths:
++        return _fail(drop_rules.REASON_EMPTY)
++
++    kind = str(message.get("kind") or DEFAULT_KIND)
++    if kind not in db.ARCHIVE_KINDS:
++        return _fail("不支持的归档目标：%s" % kind)
++
++    item_id = None
++    if kind == "inventory_attachment":
++        try:
++            item_id = int(message.get("item_id"))
++        except (TypeError, ValueError):
++            return _fail("库存附件必须指定物品")
++        if not db.get_inventory_item(item_id):
++            return _fail("库存物品不存在，无法归档")
++
++    max_file, max_batch = _limits()
++    checked = drop_rules.classify_many(paths, max_file, max_batch)
++    accepted = checked["accepted"]
++    if not accepted:
++        reason = (checked["blocked"][0]["reason"] if checked["blocked"]
++                  else drop_rules.REASON_EMPTY)
++        return _fail(reason)
++
++    return {
++        "ok": True,
++        "error": "",
++        "paths": [f["path"] for f in accepted],
++        "kind": kind,
++        "item_id": item_id,
++        "skipped": checked["blocked"],
++        "bytes": checked["bytes"],
++    }
++
++
++def describe(kind, archived, skipped, failed) -> str:
++    """结果文案（设计稿 §5.3 口径，宿主与主程序共用一个说法）。"""
++    if archived and not skipped and not failed:
++        return "已归档 %d 个文件 · %s" % (archived, kind_label(kind))
++    parts = ["已归档 %d 个" % archived]
++    if skipped:
++        parts.append("%d 个被跳过" % skipped)
++    if failed:
++        parts.append("%d 个失败" % failed)
++    return " · ".join(parts)
++
++
++def handle_drop(message) -> dict:
++    """落库入口：返回给宿主的 `archive_result` 载荷（不含 request_id）。"""
++    checked = validate_drop(message)
++    if not checked["ok"]:
++        reply = _fail(checked["error"])
++        reply.update(batch_id=None, archived=0, skipped=0, failed=0,
++                     message=checked["error"])
++        return reply
++
++    try:
++        result = archive.archive_files(
++            checked["paths"], checked["kind"], item_id=checked["item_id"],
++            batch_id=archive.new_batch_id())
++    except archive.ArchiveError as exc:
++        reply = _fail(str(exc))
++        reply.update(batch_id=None, archived=0, skipped=0, failed=0, message=str(exc))
++        return reply
++    except Exception as exc:                # 磁盘满 / 权限 / 库异常：源文件不动
++        error = "归档失败：%s" % (exc or exc.__class__.__name__)
++        reply = _fail(error)
++        reply.update(batch_id=None, archived=0, skipped=len(checked["paths"]),
++                     failed=len(checked["paths"]), message=error)
++        return reply
++
++    archived = len(result["items"])
++    skipped = len(result["skipped"])
++    failed = len(result["failed"])
++    detail = result["failed"] or result["skipped"]
++    error = detail[0]["reason"] if detail else ""
++    return {
++        "ok": bool(archived),
++        "error": "" if archived else (error or "没归档成功"),
++        "batch_id": result["batch_id"],
++        "kind": checked["kind"],
++        "archived": archived,
++        "skipped": skipped,
++        "failed": failed,
++        "bytes": result["bytes"],
++        "duplicate": sum(1 for item in result["items"] if item.get("duplicate")),
++        "items": [{"log_id": i["log_id"], "target_id": i["target_id"],
++                   "name": i["original_name"], "size": i["size"]}
++                  for i in result["items"]],
++        "message": describe(checked["kind"], archived, skipped, failed),
++    }
+diff --git a/tests/test_m3_panel_shelf.py b/tests/test_m3_panel_shelf.py
+new file mode 100644
+index 0000000..a22b72b
+--- /dev/null
++++ b/tests/test_m3_panel_shelf.py
+@@ -0,0 +1,405 @@
++"""
++tests/test_m3_panel_shelf.py — 悬浮文件中转小窗：几何吸附 / 拖入规则 / 跨进程协议 / 归档接线
++（stdlib unittest，无需 GUI；PySide6 窗口本身不在 Linux 容器运行）
++
++覆盖（沿用 tests/ 下临时库沙箱模式）：
++  1. panels/shelf_geometry.py：左右上下吸附、未命中原位夹取、超屏夹回、多屏恢复、默认位置；
++  2. services/drop_rules.py：文档/图片/压缩包/可执行/文件夹分类、单文件与单次上限、去重、体积文案；
++  3. services/ipc.py：新增命令与事件进白名单、未知命令拒绝、drop_received → archive_result 往返；
++  4. services/shelf_service.py：宿主配置下发、总开关关闭、目标类型与库存物品校验、
++     归档真实落库（bookmark_file / inventory_attachment）、跳过与失败、按 batch_id 整批撤销。
++
++图形部分（磁吸手感、拖动、置顶、系统拖入光标）**需 Windows 真机确认**。
++"""
++
++import contextlib
++import os
++import shutil
++import sys
++import tempfile
++import threading
++import unittest
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++if ROOT not in sys.path:
++    sys.path.insert(0, ROOT)
++
++import db  # noqa: E402
++import settings  # noqa: E402
++from panels import shelf_geometry as geo  # noqa: E402
++from services import archive, drop_rules, ipc, shelf_service  # noqa: E402
++
++AREA = (0, 0, 1920, 1040)
++W, H = geo.PANEL_W, geo.PANEL_H
++
++
++@contextlib.contextmanager
++def sandbox_db():
++    """把 db 三个路径全局量指向临时目录（与 M3 其它用例同法）。"""
++    old = (db.DATA_DIR, db.DB_PATH, db.ATTACHMENTS_DIR)
++    folder = tempfile.mkdtemp(prefix="moneybook-shelf-")
++    db.DATA_DIR = folder
++    db.DB_PATH = os.path.join(folder, "moneybook.db")
++    db.ATTACHMENTS_DIR = os.path.join(folder, "attachments")
++    src = os.path.join(folder, "src")
++    os.makedirs(src, exist_ok=True)
++    try:
++        db.init_db()
++        yield folder, src
++    finally:
++        db.DATA_DIR, db.DB_PATH, db.ATTACHMENTS_DIR = old
++        shutil.rmtree(folder, ignore_errors=True)
++
++
++def make_file(folder, name, data=b"payload"):
++    path = os.path.join(folder, name)
++    os.makedirs(os.path.dirname(path), exist_ok=True)
++    with open(path, "wb") as handle:
++        handle.write(data)
++    return path
++
++
++# ---------------------------------------------------------------
++# 1. 几何：吸附 / 夹取 / 多屏
++# ---------------------------------------------------------------
++
++class ShelfGeometryTests(unittest.TestCase):
++
++    def test_snap_left_edge(self):
++        self.assertEqual(geo.snap(5, 300, W, H, AREA), (geo.EDGE_GAP, 300, geo.EDGE_LEFT))
++
++    def test_snap_right_edge(self):
++        x = AREA[2] - W - 6
++        self.assertEqual(geo.snap(x, 300, W, H, AREA),
++                         (AREA[2] - W - geo.EDGE_GAP, 300, geo.EDGE_RIGHT))
++
++    def test_snap_top_and_bottom(self):
++        self.assertEqual(geo.snap(800, 2, W, H, AREA),
++                         (800, geo.EDGE_GAP, geo.EDGE_TOP))
++        self.assertEqual(geo.snap(800, AREA[3] - H - 3, W, H, AREA),
++                         (800, AREA[3] - H - geo.EDGE_GAP, geo.EDGE_BOTTOM))
++
++    def test_no_snap_keeps_position_but_clamps(self):
++        self.assertEqual(geo.snap(600, 400, W, H, AREA), (600, 400, geo.EDGE_NONE))
++        # 拖出屏幕右侧：仍按「距边 ≤24px」判定吸附（负距离也算），夹回可用区
++        x, y, edge = geo.snap(3000, -200, W, H, AREA)
++        self.assertEqual(edge, geo.EDGE_RIGHT)
++        self.assertEqual((x, y), (AREA[2] - W - geo.EDGE_GAP, 0))
++
++    def test_left_wins_on_corner_tie(self):
++        # 左上角同时满足左右上下：按 左 → 右 → 上 → 下 的平局优先级
++        self.assertEqual(geo.snap(10, 10, W, H, AREA)[2], geo.EDGE_LEFT)
++
++    def test_invalid_area_is_identity(self):
++        self.assertEqual(geo.snap(10, 20, W, H, (0, 0, 0, 0)), (10, 20, geo.EDGE_NONE))
++
++    def test_panel_larger_than_area_sticks_top_left(self):
++        x, y, _edge = geo.snap(50, 50, 900, 700, (0, 0, 600, 500))
++        self.assertEqual((x, y), (0, 0))
++
++    def test_default_pos_is_right_top(self):
++        self.assertEqual(geo.default_pos(W, H, AREA),
++                         (AREA[2] - W - geo.EDGE_GAP, geo.DEFAULT_TOP))
++
++    def test_restore_second_screen(self):
++        second = (1920, 0, 1280, 1024)
++        x, y = geo.restore((2000, 300), W, H, [AREA, second])
++        self.assertEqual((x, y), (2000, 300))
++
++    def test_restore_when_monitor_unplugged(self):
++        x, y = geo.restore((2600, 300), W, H, [AREA])   # 存在不存在的第二块屏
++        self.assertEqual((x, y), geo.default_pos(W, H, AREA))
++
++    def test_restore_clamps_inside_area(self):
++        # 仍与屏幕有交集：夹回可用区，不当作「找不到屏幕」
++        self.assertEqual(geo.restore((1800, -50), W, H, [AREA]),
++                         (AREA[2] - W, 0))
++
++    def test_restore_offscreen_falls_back_to_default(self):
++        # 完全在屏幕外：回退到第一块屏右上角，避免窗口找不回来
++        self.assertEqual(geo.restore((5000, -50), W, H, [AREA]),
++                         geo.default_pos(W, H, AREA))
++
++    def test_restore_without_saved_position(self):
++        self.assertEqual(geo.restore(None, W, H, [AREA]),
++                         geo.default_pos(W, H, AREA))
++        self.assertEqual(geo.restore(None, W, H, []), (0, geo.DEFAULT_TOP))
++
++    def test_normalize_edge(self):
++        self.assertEqual(geo.normalize_edge("right"), geo.EDGE_RIGHT)
++        self.assertEqual(geo.normalize_edge("diagonal"), geo.EDGE_NONE)
++        self.assertEqual(geo.normalize_edge(None), geo.EDGE_NONE)
++
++
++# ---------------------------------------------------------------
++# 2. 拖入规则（需求 v1.3 §12.4）
++# ---------------------------------------------------------------
++
++class DropRulesTests(unittest.TestCase):
++
++    def test_document_and_archive_go_to_bookmarks(self):
++        for name in ("报告.pdf", "课表.xlsx", "笔记.md", "资料.zip", "课件.pptx"):
++            info = drop_rules.classify(name, size=10, is_dir=False)
++            self.assertFalse(info["blocked"], name)
++            self.assertEqual(info["target"], drop_rules.TARGET_BOOKMARK, name)
++
++    def test_image_asks(self):
++        info = drop_rules.classify("截图.PNG", size=10, is_dir=False)
++        self.assertEqual(info["category"], drop_rules.CATEGORY_IMAGE)
++        self.assertEqual(info["target"], drop_rules.TARGET_ASK)
++
++    def test_unknown_type_asks(self):
++        info = drop_rules.classify("data.xyz", size=10, is_dir=False)
++        self.assertEqual(info["category"], drop_rules.CATEGORY_OTHER)
++        self.assertEqual(info["target"], drop_rules.TARGET_ASK)
++
++    def test_executables_and_shortcuts_are_blocked(self):
++        for name in ("setup.exe", "启动.lnk", "run.bat", "x.cmd", "a.ps1", "b.msi"):
++            info = drop_rules.classify(name, size=10, is_dir=False)
++            self.assertTrue(info["blocked"], name)
++            self.assertEqual(info["target"], drop_rules.TARGET_NONE, name)
++            self.assertEqual(info["reason"], drop_rules.REASON_BLOCKED, name)
++
++    def test_folder_blocked(self):
++        info = drop_rules.classify("/tmp/资料", is_dir=True)
++        self.assertEqual(info["category"], drop_rules.CATEGORY_FOLDER)
++        self.assertEqual(info["reason"], drop_rules.REASON_FOLDER)
++
++    def test_missing_file_blocked(self):
++        info = drop_rules.classify(os.path.join(tempfile.gettempdir(), "不存在的文件-xyz.pdf"))
++        self.assertTrue(info["blocked"])
++        self.assertEqual(info["reason"], drop_rules.REASON_MISSING)
++
++    def test_single_file_limit(self):
++        info = drop_rules.classify("大文件.zip", size=3 * 1024 * 1024,
++                                   is_dir=False, max_file_bytes=2 * 1024 * 1024)
++        self.assertTrue(info["blocked"])
++        self.assertTrue(info["over_limit"])
++        self.assertIn("单文件上限", info["reason"])
++
++    def test_batch_limit_with_injected_sizes(self):
++        # classify_many 走磁盘；这里用真实小文件验证累计上限（每个 1 字节）
++        folder = tempfile.mkdtemp(prefix="moneybook-drop-")
++        try:
++            one = make_file(folder, "a.pdf", b"1")
++            two = make_file(folder, "b.pdf", b"2")
++            checked = drop_rules.classify_many([one, two], max_batch_bytes=1)
++            self.assertEqual(checked["accepted_count"], 1)
++            self.assertEqual(checked["blocked_count"], 1)
++            self.assertIn("单次上限", checked["blocked"][0]["reason"])
++        finally:
++            shutil.rmtree(folder, ignore_errors=True)
++
++    def test_dedupe_and_empty_filter(self):
++        paths = ["/a/b.pdf", "/a/b.pdf", "", None, "/a/c.pdf"]
++        self.assertEqual(drop_rules.dedupe_paths(paths), ["/a/b.pdf", "/a/c.pdf"])
++        self.assertEqual(drop_rules.dedupe_paths(None), [])
++
++    def test_format_size(self):
++        self.assertEqual(drop_rules.format_size(0), "0 B")
++        self.assertEqual(drop_rules.format_size(820), "820 B")
++        self.assertEqual(drop_rules.format_size(46 * 1024), "46 KB")
++        self.assertEqual(drop_rules.format_size(int(1.3 * 1024 * 1024)), "1.3 MB")
++        self.assertEqual(drop_rules.format_size(1024 ** 3), "1 GB")
++
++    def test_summary_counts_only_accepted(self):
++        folder = tempfile.mkdtemp(prefix="moneybook-drop-")
++        try:
++            good = make_file(folder, "报告.pdf", b"12345")
++            bad = make_file(folder, "setup.exe", b"x")
++            checked = drop_rules.classify_many([good, bad])
++            self.assertEqual(checked["count"], 2)
++            self.assertEqual(checked["accepted_count"], 1)
++            self.assertEqual(checked["blocked_count"], 1)
++            self.assertEqual(checked["summary"], "1 个文件 · 5 B")
++        finally:
++            shutil.rmtree(folder, ignore_errors=True)
++
++
++# ---------------------------------------------------------------
++# 3. 跨进程协议（命令白名单 + 事件往返）
++# ---------------------------------------------------------------
++
++class IpcProtocolTests(unittest.TestCase):
++
++    def test_shelf_commands_and_events_are_whitelisted(self):
++        for command in ("shelf_show", "shelf_hide", "shelf_toggle",
++                        "shelf_config", "archive_result"):
++            self.assertIn(command, ipc.HOST_COMMANDS)
++        for event in ("drop_received", "geometry_changed", "shelf_visibility"):
++            self.assertIn(event, ipc.HOST_EVENTS)
++
++    def test_encode_decode_keeps_chinese_paths(self):
++        message = {"type": "drop_received", "request_id": "r1",
++                   "paths": [r"C:\Users\小明\课程 报告.pdf"],
++                   "kind": "bookmark_file", "item_id": None}
++        self.assertEqual(ipc.decode(ipc.encode(message)), message)
++
++    def test_unknown_command_is_rejected_locally(self):
++        client = ipc.IpcClient(os.path.join(tempfile.gettempdir(), "never.sock"))
++        reply = client.request("drop_everything", timeout=0.1)
++        self.assertFalse(reply["ok"])
++        self.assertIn("不认识的命令", reply["error"])
++
++    def test_shelf_request_and_drop_event_roundtrip(self):
++        folder = tempfile.mkdtemp(prefix="moneybook-ipc-shelf-")
++        address = os.path.join(folder, "panels.sock")
++        server = ipc.IpcServer(address=address)
++        received = {}
++        replies = {}
++
++        def serve():
++            peer = server.accept()
++            config = peer.recv(timeout=5)
++            received["config"] = config
++            peer.send({"reply_to": config["req_id"], "type": "pong", "ok": True})
++            peer.send({"type": "drop_received", "request_id": "r1",
++                       "paths": ["/tmp/a.pdf"], "kind": "bookmark_file",
++                       "item_id": None})
++            replies["archive"] = peer.recv(timeout=5)
++            peer.close()
++
++        thread = threading.Thread(target=serve, daemon=True)
++        thread.start()
++        events = []
++        client = ipc.IpcClient(address, on_event=events.append)
++        try:
++            self.assertTrue(client.connect(timeout=5))
++            self.assertTrue(client.request("shelf_config", timeout=5,
++                                           config={"archive": {"enabled": True}}))
++            self.assertTrue(client.send({"type": "archive_result", "request_id": "r1",
++                                         "ok": True, "archived": 1}))
++            thread.join(timeout=5)
++            self.assertEqual(received["config"]["type"], "shelf_config")
++            self.assertEqual(replies["archive"]["archived"], 1)
++            self.assertEqual(events[0]["type"], "drop_received")
++            self.assertEqual(events[0]["paths"], ["/tmp/a.pdf"])
++        finally:
++            client.close()
++            server.close()
++            shutil.rmtree(folder, ignore_errors=True)
++
++
++# ---------------------------------------------------------------
++# 4. 主程序侧归档接线
++# ---------------------------------------------------------------
++
++class ShelfServiceTests(unittest.TestCase):
++
++    def test_host_config_shape(self):
++        with sandbox_db() as (_folder, _src):
++            db.add_inventory("抽纸", quantity=2, unit="包")
++            item_id = db.list_inventory()[0]["id"]
++            settings.set_archive_enabled(True)
++            config = shelf_service.build_host_config(rect={"x": 10, "y": 20},
++                                                     theme="light")
++            self.assertEqual(config["rect"], {"x": 10, "y": 20})
++            self.assertEqual(config["theme"], "light")
++            self.assertTrue(config["archive"]["enabled"])
++            self.assertEqual(config["archive"]["mode"], settings.archive_mode())
++            self.assertEqual(len(config["inventory_items"]), 1)
++            self.assertEqual(config["inventory_items"][0]["id"], item_id)
++            self.assertEqual(config["inventory_items"][0]["name"], "抽纸")
++
++    def test_drop_refused_when_archive_disabled(self):
++        with sandbox_db() as (_folder, src):
++            path = make_file(src, "报告.pdf")
++            reply = shelf_service.handle_drop(
++                {"paths": [path], "kind": "bookmark_file"})
++            self.assertFalse(reply["ok"])
++            self.assertIn("拖入归档已关闭", reply["error"])
++            self.assertIsNone(reply["batch_id"])
++
++    def test_drop_archives_document_into_bookmarks(self):
++        with sandbox_db() as (_folder, src):
++            settings.set_archive_enabled(True)
++            path = make_file(src, "课程报告.pdf", b"hello-pdf")
++            reply = shelf_service.handle_drop(
++                {"paths": [path], "kind": "bookmark_file", "item_id": None})
++            self.assertTrue(reply["ok"], reply)
++            self.assertEqual(reply["archived"], 1)
++            self.assertTrue(reply["batch_id"])
++            self.assertIn("收藏夹", reply["message"])
++            self.assertEqual(len(db.list_bookmark_files()), 1)
++            self.assertTrue(os.path.exists(path))            # 源文件保留
++
++    def test_drop_archives_into_inventory_attachment(self):
++        with sandbox_db() as (_folder, src):
++            settings.set_archive_enabled(True)
++            db.add_inventory("洗发水", quantity=1, unit="瓶")
++            item_id = db.list_inventory()[0]["id"]
++            path = make_file(src, "发票.png", b"png-bytes")
++            reply = shelf_service.handle_drop(
++                {"paths": [path], "kind": "inventory_attachment",
++                 "item_id": item_id})
++            self.assertTrue(reply["ok"], reply)
++            self.assertEqual(len(db.list_inventory_attachments(item_id)), 1)
++            self.assertIn("库存附件", reply["message"])
++
++    def test_inventory_target_requires_existing_item(self):
++        with sandbox_db() as (_folder, src):
++            settings.set_archive_enabled(True)
++            path = make_file(src, "发票.png")
++            missing = shelf_service.handle_drop(
++                {"paths": [path], "kind": "inventory_attachment", "item_id": 999})
++            self.assertFalse(missing["ok"])
++            self.assertIn("库存物品不存在", missing["error"])
++            no_id = shelf_service.handle_drop(
++                {"paths": [path], "kind": "inventory_attachment"})
++            self.assertFalse(no_id["ok"])
++            self.assertIn("必须指定物品", no_id["error"])
++
++    def test_unknown_kind_is_rejected(self):
++        with sandbox_db() as (_folder, src):
++            settings.set_archive_enabled(True)
++            path = make_file(src, "报告.pdf")
++            reply = shelf_service.handle_drop({"paths": [path], "kind": "ledger"})
++            self.assertFalse(reply["ok"])
++            self.assertIn("不支持的归档目标", reply["error"])
++
++    def test_blocked_file_is_skipped_by_main(self):
++        with sandbox_db() as (_folder, src):
++            settings.set_archive_enabled(True)
++            good = make_file(src, "报告.pdf", b"1")
++            bad = make_file(src, "setup.exe", b"2")
++            checked = shelf_service.validate_drop(
++                {"paths": [good, bad], "kind": "bookmark_file"})
++            self.assertTrue(checked["ok"])
++            self.assertEqual(checked["paths"], [good])
++            self.assertEqual(len(checked["skipped"]), 1)
++
++            reply = shelf_service.handle_drop(
++                {"paths": [bad], "kind": "bookmark_file"})
++            self.assertFalse(reply["ok"])
++            self.assertIn("不支持直接归档", reply["error"])
++
++    def test_drop_undo_by_batch_removes_records_and_copies(self):
++        with sandbox_db() as (_folder, src):
++            settings.set_archive_enabled(True)
++            one = make_file(src, "a.pdf", b"a")
++            two = make_file(src, "b.pdf", b"b")
++            reply = shelf_service.handle_drop(
++                {"paths": [one, two], "kind": "bookmark_file"})
++            self.assertTrue(reply["ok"])
++            self.assertEqual(reply["archived"], 2)
++            self.assertEqual(len(db.list_bookmark_files()), 2)
++
++            undone = archive.undo_batch(reply["batch_id"])
++            self.assertEqual(undone["undone"], 2)
++            self.assertEqual(len(db.list_bookmark_files()), 0)
++            self.assertTrue(os.path.exists(one) and os.path.exists(two))
++
++    def test_ask_before_does_not_block_archiving(self):
++        # ask_before 只是宿主侧是否弹确认卡；主程序照常归档（宿主已确认过）
++        with sandbox_db() as (_folder, src):
++            settings.set_archive_enabled(True)
++            settings.set_archive_ask_before(True)
++            path = make_file(src, "截图.png", b"img")
++            reply = shelf_service.handle_drop(
++                {"paths": [path], "kind": "bookmark_file"})
++            self.assertTrue(reply["ok"])
++            self.assertEqual(reply["archived"], 1)
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.47.3
+

@@ -1,0 +1,1044 @@
+From 1e058d4068c8bcfb479d620caf9e7782a7b6b2b5 Mon Sep 17 00:00:00 2001
+From: traeagent <traeagent@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:54:15 +0800
+Subject: [PATCH 4/6] =?UTF-8?q?feat(m3):=20=E5=BD=92=E6=A1=A3=E6=92=A4?=
+ =?UTF-8?q?=E9=94=80=E5=85=A5=E5=8F=A3=E2=80=94=E2=80=94=E6=8B=96=E5=85=A5?=
+ =?UTF-8?q?=20toast=20=E6=92=A4=E9=94=80=20+=20=E5=BD=92=E6=A1=A3=E8=AE=B0?=
+ =?UTF-8?q?=E5=BD=95=E8=A7=86=E5=9B=BE?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- services/archive.py：新增 retention_days() / within_retention()，撤销保留期判定可单测
+- ui/archive_view.py（新增）：record_view / group_records 纯逻辑、undo_now 撤销包装
+  （超期拒绝、幂等、文案），以及设置页「归档记录」对话框：单条撤销、按批次撤销、
+  显示已撤销状态、切换「显示已撤销」，打开时按保留期清理日志行
+- main.py：拖入归档成功后的 toast 带「撤销」，整批撤销后刷新已建页面与打开的记录视图
+- pages/settings.py：拖入归档面板新增「归档记录与撤销」入口与可撤销/已撤销条数
+- ui/components.py：toast 支持 duration，带动作按钮默认停留 8 秒
+- tests/test_m3_archive_ui.py（新增 28 例）
+
+撤销只删业务记录与 attachments/archive/ 下的副本，源文件不动；对话框尺寸与滚动
+观感需 Windows 真机确认。
+---
+ main.py                     |  36 ++-
+ pages/settings.py           |  26 ++-
+ services/archive.py         |  39 +++-
+ tests/test_m3_archive_ui.py | 446 ++++++++++++++++++++++++++++++++++++
+ ui/archive_view.py          | 331 ++++++++++++++++++++++++++
+ ui/components.py            |  13 +-
+ 6 files changed, 880 insertions(+), 11 deletions(-)
+ create mode 100644 tests/test_m3_archive_ui.py
+ create mode 100644 ui/archive_view.py
+
+diff --git a/main.py b/main.py
+index 6569c4d..fc3f541 100644
+--- a/main.py
++++ b/main.py
+@@ -27,6 +27,7 @@ from services import (clipboard_guard, panel_control, quick_entry_service,
+                       shelf_service)
+ from services.secrets_session import AutoLockMonitor
+ from services.secrets_session import session as secrets_session
++from ui import archive_view
+ from ui import components
+ from ui import skin as skin_mod
+ from ui.nav import DOCK_HEIGHT, Dock, tokens
+@@ -218,14 +219,39 @@ def main(page: ft.Page):
+         payload.update(reply)
+         quick_host.send(payload)
+         if reply.get("ok"):
+-            components.toast(page, reply.get("message") or "已归档")
+-            for key, mod in (("bookmarks", bookmarks), ("inventory", inventory),
+-                             ("dashboard", dashboard)):
+-                if key in cache and hasattr(mod, "on_show"):
+-                    mod.on_show(page)
++            message = reply.get("message") or "已归档"
++            batch_id = reply.get("batch_id")
++            if batch_id:
++                # 撤销入口：按设置里的保留期生效（ui/archive_view.undo_now 校验）
++                components.toast(page, message, action_label="撤销",
++                                 on_action=lambda: undo_archive(batch_id))
++            else:
++                components.toast(page, message)
++            refresh_pages("bookmarks", "inventory", "dashboard")
+         else:
+             components.toast(page, reply.get("error") or "归档失败", kind="error")
+ 
++    def refresh_pages(*keys):
++        """刷新已建好的页面（撤销 / 归档后保持列表与统计一致）。"""
++        changed = False
++        for key in keys:
++            mod = dict((k, m) for k, _, _, m in NAV_ITEMS).get(key)
++            if key in cache and mod is not None and hasattr(mod, "on_show"):
++                mod.on_show(page)
++                changed = True
++        if changed:
++            page.update()
++
++    def undo_archive(batch_id):
++        """toast 上的「撤销」：整批撤销本次拖入（删副本与记录，源文件不动）。"""
++        outcome = archive_view.undo_now(batch_id=batch_id)
++        if outcome.get("ok"):
++            components.toast(page, outcome.get("message") or "已撤销")
++            refresh_pages("bookmarks", "inventory", "dashboard", "settings")
++            archive_view.refresh_views()
++        else:
++            components.toast(page, outcome.get("error") or "撤销失败", kind="error")
++
+     def handle_quick_event(msg):
+         """宿主事件（已回到 Flet 主线程）。"""
+         typ = msg.get("type")
+diff --git a/pages/settings.py b/pages/settings.py
+index 2d28bd8..1bcb287 100644
+--- a/pages/settings.py
++++ b/pages/settings.py
+@@ -4,7 +4,7 @@ pages/settings.py — 正式设置页（M3 交接 §4.2 / 需求 v1.3 §12）
+ 范围（本轮）：
+   - 节奏条口径与公式显示：rhythm_basis / rhythm_show_formula
+   - 密码本：查看时长、复制后剪贴板清空时长、自动锁阈值（secret_*）
+-  - 拖入归档：archive_* 设置键（归档页面与小窗拖入另行排期）
++  - 拖入归档：archive_* 设置键 + 「归档记录」撤销入口（ui/archive_view.py）
+   - 整库备份与还原入口：db.backup_to / db.restore_from
+   - 存储状态：db.journal_status() 降级提示 + 数据目录
+ 
+@@ -24,6 +24,7 @@ import flet as ft
+ import db
+ import settings
+ from services import backup as backup_service
++from ui import archive_view
+ from ui import components
+ from ui import skin as skin_mod
+ 
+@@ -254,6 +255,26 @@ def build(page: ft.Page):
+                                     settings.archive_undo_limit, v),
+         1, 1000, "条", "撤销记录上限")
+ 
++    # ---------- 归档记录（撤销入口）----------
++    records_hint = ft.Text("", size=12, color=skin.text3, text_align=ft.TextAlign.RIGHT)
++    records_btn = ft.TextButton(
++        "归档记录", icon=ft.icons.HISTORY,
++        style=ft.ButtonStyle(color=skin.accent),
++        on_click=lambda e: archive_view.open_archive_dialog(
++            page, skin, on_changed=refresh))
++
++    def refresh_record_counts():
++        """可撤销 / 已撤销条数（撤销后由对话框回调刷新）。"""
++        try:
++            active = len(db.list_archive_log(limit=None))
++            undone = len(db.list_archive_log(limit=None, include_undone=True)) - active
++        except Exception:
++            active = undone = 0
++        records_hint.value = "可撤销 %d 条 · 已撤销 %d 条" % (active, undone)
++
++    records_box = ft.Column([records_btn, records_hint], spacing=0, tight=True,
++                            horizontal_alignment=ft.CrossAxisAlignment.END)
++
+     archive_panel = components.entry_panel(skin, "拖入归档", ft.Column([
+         row("启用拖入归档", archive_sw, "关闭时小窗不接收文件拖入"),
+         row("归档前确认", ask_sw, "每次拖入先选目标；可勾选「同类文件以后都这样」"),
+@@ -263,6 +284,8 @@ def build(page: ft.Page):
+         row("撤销记录保留", undo_days_row, "与条数上限先到者为准"),
+         row("撤销记录上限", undo_limit_row),
+         row("相同文件重复提示", dup_sw, "按 SHA-256 判断，只提示不拦截"),
++        row("归档记录与撤销", records_box,
++            "单条或整批撤销，撤销后归档副本删除、源文件不动"),
+     ], spacing=14))
+ 
+     # ---------- 备份与还原 ----------
+@@ -409,6 +432,7 @@ def build(page: ft.Page):
+                                 (undo_limit_row, settings.archive_undo_limit)):
+             control.controls[0].value = str(getter())
+             control.controls[0].error_text = None
++        refresh_record_counts()
+         refresh_journal()
+         if update:
+             page.update()
+diff --git a/services/archive.py b/services/archive.py
+index 89942ce..4b39db6 100644
+--- a/services/archive.py
++++ b/services/archive.py
+@@ -7,7 +7,8 @@ services/archive.py — 拖入归档与撤销（需求 v1.3 §12.4 / ADR-013 §2
+      任一步失败都删副本、源文件不动。
+   2. undo_batch() / undo_archive()：按 `batch_id` 整批或按单条撤销——删业务记录、
+      删归档副本、写 `undone_at`；源文件从不碰。
+-  3. list_records() / purge_expired()：归档记录列表与保留期清理（只删日志行）。
++  3. list_records() / purge_expired() / within_retention()：归档记录列表、
++     保留期清理（只删日志行）与撤销保留期判定（UI 撤销入口用）。
+ 
+ 约定：
+   - 归档文件放 `attachments/archive/bookmarks/YYYY/MM/` 与
+@@ -33,7 +34,7 @@ import os
+ import re
+ import shutil
+ import uuid
+-from datetime import datetime
++from datetime import datetime, timedelta
+ 
+ import db
+ import settings
+@@ -418,6 +419,40 @@ def list_records(limit=50, offset=0, include_undone=False, kind=None,
+                                batch_id=batch_id, limit=limit, offset=offset)
+ 
+ 
++def _parse_when(value):
++    """archive_log.created_at（YYYY-MM-DDTHH:MM:SS）→ datetime；解析不了返回 None。"""
++    text = str(value or "").strip().replace("T", " ")
++    for fmt, size in (("%Y-%m-%d %H:%M:%S", 19), ("%Y-%m-%d %H:%M", 16),
++                      ("%Y-%m-%d", 10)):
++        try:
++            return datetime.strptime(text[:size], fmt)
++        except ValueError:
++            continue
++    return None
++
++
++def retention_days():
++    """撤销保留天数（settings.archive_undo_days；≤0 表示不限制）。"""
++    try:
++        return int(settings.archive_undo_days())
++    except (TypeError, ValueError):
++        return 30
++
++
++def within_retention(created_at, now=None, days=None):
++    """该归档记录是否还在撤销保留期内（时间解析不了按「在期内」处理，不阻断撤销）。"""
++    if days is None:
++        days = retention_days()
++    days = int(days or 0)
++    if days <= 0:
++        return True
++    when = _parse_when(created_at)
++    if when is None:
++        return True
++    return (now or datetime.now()) - when <= timedelta(days=days)
++
++
++
+ def purge_expired(days=None, keep=None):
+     """按保留期清理归档日志（默认 settings 的 30 天 / 最近 50 条）。"""
+     if days is None:
+diff --git a/tests/test_m3_archive_ui.py b/tests/test_m3_archive_ui.py
+new file mode 100644
+index 0000000..26e88a4
+--- /dev/null
++++ b/tests/test_m3_archive_ui.py
+@@ -0,0 +1,446 @@
++"""
++tests/test_m3_archive_ui.py — 归档记录视图与撤销入口验收用例
++（stdlib unittest，无真实窗口）
++
++覆盖：
++  纯逻辑（ui/archive_view.py）
++    - size_text / when_text 文案格式化
++    - record_view 四种状态：可撤销 / 已撤销 / 超过保留期 / 目标已删除
++    - group_records 按 batch_id 分组、计数、summary、「撤销整批」可用条件
++  撤销（archive.undo_archive / undo_batch 的保留期与文案包装）
++    - 单条撤销：删记录 + 删归档副本 + 写 undone_at，源文件不动
++    - 整批撤销、重复撤销幂等、超期拒绝、记录不存在、delete_files=False
++  界面接线（FakePage，仅验证控件树与回调）
++    - 对话框结构、记录行文案、点「撤销」/「撤销整批」、切换「显示已撤销」
++    - ui.components.toast 带动作按钮时默认停留 8 秒
++
++图形观感（对话框尺寸/滚动/按钮位置）仍需 Windows 真机确认。
++"""
++
++import os
++import shutil
++import sys
++import tempfile
++import unittest
++from datetime import datetime, timedelta
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++if ROOT not in sys.path:
++    sys.path.insert(0, ROOT)
++
++import flet as ft  # noqa: E402
++
++import db  # noqa: E402
++import settings  # noqa: E402
++from services import archive  # noqa: E402
++from ui import archive_view, components  # noqa: E402
++
++
++class Sandbox:
++    """把 db 的三个路径全局量指向临时目录（与 test_m3_archive 同一套做法）。"""
++
++    def __enter__(self):
++        self.dir = tempfile.mkdtemp(prefix="moneybook-arch-ui-")
++        self.old = (db.DATA_DIR, db.DB_PATH, db.ATTACHMENTS_DIR)
++        db.DATA_DIR = self.dir
++        db.DB_PATH = os.path.join(self.dir, "moneybook.db")
++        db.ATTACHMENTS_DIR = os.path.join(self.dir, "attachments")
++        self.src = os.path.join(self.dir, "src")
++        os.makedirs(self.src, exist_ok=True)
++        return self
++
++    def __exit__(self, *exc):
++        db.DATA_DIR, db.DB_PATH, db.ATTACHMENTS_DIR = self.old
++        shutil.rmtree(self.dir, ignore_errors=True)
++
++    def source(self, name, data=None):
++        path = os.path.join(self.src, name)
++        with open(path, "wb") as f:
++            f.write(data if data is not None else name.encode("utf-8"))
++        return path
++
++    def abs_of(self, rel_path):
++        return os.path.join(db.ATTACHMENTS_DIR, *str(rel_path).split("/"))
++
++
++class FakePage:
++    """只实现对话框用到的 Page 能力：update / open / snack_bar。"""
++
++    def __init__(self):
++        self.snack_bar = None
++        self.opened = []
++        self.overlay = []
++
++    def update(self):
++        pass
++
++    def open(self, control):
++        self.opened.append(control)
++
++
++def walk(control):
++    yield control
++    for attr in ("controls", "content", "actions", "title", "leading", "trailing"):
++        value = getattr(control, attr, None)
++        if isinstance(value, list):
++            for item in value:
++                yield from walk(item)
++        elif isinstance(value, ft.Control):
++            yield from walk(value)
++
++
++def find(control, cls):
++    return [c for c in walk(control) if isinstance(c, cls)]
++
++
++def texts(control):
++    return [c.value for c in find(control, ft.Text)]
++
++
++def buttons(control, label):
++    return [b for b in find(control, ft.TextButton) if b.text == label]
++
++
++# ---------------------------------------------------------------
++# 纯逻辑
++# ---------------------------------------------------------------
++
++class RecordFormatTests(unittest.TestCase):
++
++    def test_size_text(self):
++        self.assertEqual(archive_view.size_text(0), "0 B")
++        self.assertEqual(archive_view.size_text(999), "999 B")
++        self.assertEqual(archive_view.size_text(2048), "2 KB")
++        self.assertEqual(archive_view.size_text(5 * 1024 * 1024), "5.0 MB")
++        self.assertEqual(archive_view.size_text(2 * 1024 ** 3), "2.00 GB")
++        self.assertEqual(archive_view.size_text(None), "0 B")
++        self.assertEqual(archive_view.size_text("bad"), "")
++
++    def test_when_text(self):
++        self.assertEqual(archive_view.when_text("2026-12-30T10:20:33"), "12-30 10:20")
++        self.assertEqual(archive_view.when_text("2026-12-30 10:20:33"), "12-30 10:20")
++        self.assertEqual(archive_view.when_text("2026-12-30T10:20:33", True),
++                         "2026-12-30 10:20")
++        self.assertEqual(archive_view.when_text(""), "")
++
++    def _row(self, **kwargs):
++        base = {
++            "id": 1, "kind": "bookmark_file", "target_id": 2,
++            "batch_id": "20261230-abcdef12", "rel_path": "archive/bookmarks/x.pdf",
++            "original_name": "报告.pdf", "size": 2048,
++            "created_at": "2026-12-30T10:20:33", "undone_at": None,
++            "target_exists": 1,
++        }
++        base.update(kwargs)
++        return base
++
++    def test_record_view_state_active(self):
++        now = datetime(2026, 12, 30, 12, 0, 0)
++        item = archive_view.record_view(self._row(), now=now, days=30)
++        self.assertEqual(item["state"], "active")
++        self.assertEqual(item["state_text"], "可撤销")
++        self.assertTrue(item["can_undo"])
++        self.assertEqual(item["kind_text"], "收藏夹 · 文件")
++        self.assertEqual(item["size_text"], "2 KB")
++        self.assertEqual(item["name"], "报告.pdf")
++
++    def test_record_view_state_undone(self):
++        now = datetime(2026, 12, 30, 12, 0, 0)
++        item = archive_view.record_view(
++            self._row(undone_at="2026-12-30T11:00:00"), now=now, days=30)
++        self.assertEqual(item["state"], "undone")
++        self.assertEqual(item["state_text"], "已撤销")
++        self.assertFalse(item["can_undo"])
++
++    def test_record_view_state_expired(self):
++        now = datetime(2027, 1, 2, 12, 0, 0)
++        item = archive_view.record_view(self._row(), now=now, days=1)
++        self.assertEqual(item["state"], "expired")
++        self.assertEqual(item["state_text"], "超过保留期")
++        self.assertFalse(item["can_undo"])
++
++    def test_record_view_state_target_missing(self):
++        now = datetime(2026, 12, 30, 12, 0, 0)
++        item = archive_view.record_view(self._row(target_exists=0), now=now, days=30)
++        self.assertEqual(item["state"], "target_missing")
++        self.assertEqual(item["state_text"], "目标已删除")
++        self.assertTrue(item["can_undo"], "目标已删仍允许撤销以清理日志")
++
++    def test_group_records_by_batch(self):
++        now = datetime(2026, 12, 30, 12, 0, 0)
++        rows = [
++            self._row(id=3, batch_id="b1", original_name="c.pdf"),
++            self._row(id=2, batch_id="b1", original_name="b.pdf"),
++            self._row(id=1, batch_id="b2", original_name="a.pdf",
++                      kind="inventory_attachment"),
++        ]
++        groups = archive_view.group_records(rows, now=now, days=30)
++        self.assertEqual(len(groups), 2)
++        self.assertEqual(groups[0]["batch_id"], "b1")
++        self.assertEqual(groups[0]["count"], 2)
++        self.assertTrue(groups[0]["can_batch"])
++        self.assertIn("收藏夹 · 文件", groups[0]["summary"])
++        self.assertIn("2 个文件", groups[0]["summary"])
++        self.assertEqual(groups[1]["kind_text"], "库存附件")
++        self.assertFalse(groups[1]["can_batch"], "单条不显示撤销整批")
++
++    def test_group_records_without_batch_not_merged(self):
++        rows = [self._row(id=1, batch_id=""), self._row(id=2, batch_id="")]
++        groups = archive_view.group_records(rows, days=30)
++        self.assertEqual(len(groups), 2)
++        self.assertFalse(groups[0]["can_batch"])
++
++    def test_group_records_counts_undone(self):
++        rows = [
++            self._row(id=2, batch_id="b1"),
++            self._row(id=1, batch_id="b1", undone_at="2026-12-30T11:00:00"),
++        ]
++        group = archive_view.group_records(rows, days=30)[0]
++        self.assertEqual(group["count"], 2)
++        self.assertEqual(group["active"], 1)
++        self.assertEqual(group["undone"], 1)
++        self.assertTrue(group["can_batch"])
++
++
++class RetentionTests(unittest.TestCase):
++
++    def setUp(self):
++        self.box = Sandbox().__enter__()
++        db.init_db()
++
++    def tearDown(self):
++        self.box.__exit__()
++
++    def test_within_retention_boundaries(self):
++        now = datetime(2026, 12, 30, 12, 0, 0)
++        self.assertTrue(archive.within_retention("2026-12-29T12:00:00", now, 30))
++        self.assertFalse(archive.within_retention("2026-11-01T12:00:00", now, 30))
++        self.assertTrue(archive.within_retention("2026-11-01T12:00:00", now, 0),
++                        "0 天表示不限制")
++        self.assertTrue(archive.within_retention("坏时间", now, 30),
++                        "解析不了不阻断撤销")
++        self.assertEqual(archive.retention_days(), settings.archive_undo_days())
++
++
++# ---------------------------------------------------------------
++# 撤销
++# ---------------------------------------------------------------
++
++class UndoNowTests(unittest.TestCase):
++
++    def setUp(self):
++        self.box = Sandbox().__enter__()
++        db.init_db()
++
++    def tearDown(self):
++        self.box.__exit__()
++
++    def archive_once(self, names=("报告.pdf",), kind="bookmark_file", item_id=None):
++        paths = [self.box.source(name) for name in names]
++        return archive.archive_files(paths, kind, item_id=item_id,
++                                     batch_id=archive.new_batch_id())
++
++    def backdate_log(self, days):
++        old = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
++        with db.transaction() as c:
++            c.execute("UPDATE archive_log SET created_at=?", (old,))
++        return old
++
++    def test_undo_single_removes_record_and_copy(self):
++        result = self.archive_once()
++        item = result["items"][0]
++        outcome = archive_view.undo_now(log_id=item["log_id"])
++        self.assertTrue(outcome["ok"], outcome)
++        self.assertEqual(outcome["message"], "已撤销这条归档")
++        self.assertEqual(db.list_bookmark_files(), [])
++        self.assertFalse(os.path.exists(self.box.abs_of(item["rel_path"])))
++        self.assertTrue(db.get_archive_log(item["log_id"])["undone_at"])
++        self.assertTrue(os.path.exists(os.path.join(self.box.src, "报告.pdf")),
++                        "源文件不动")
++
++    def test_undo_batch_removes_all_in_batch(self):
++        result = self.archive_once(["a.txt", "b.txt"])
++        outcome = archive_view.undo_now(batch_id=result["batch_id"])
++        self.assertTrue(outcome["ok"], outcome)
++        self.assertIn("已撤销 2 个归档文件", outcome["message"])
++        self.assertEqual(db.list_bookmark_files(), [])
++        self.assertEqual([r for r in db.list_archive_log(limit=None, include_undone=True)
++                          if not r["undone_at"]], [])
++
++    def test_undo_twice_is_idempotent(self):
++        result = self.archive_once()
++        batch = result["batch_id"]
++        self.assertTrue(archive_view.undo_now(batch_id=batch)["ok"])
++        again = archive_view.undo_now(batch_id=batch)
++        self.assertTrue(again["ok"])
++        self.assertTrue(again["already"])
++        self.assertIn("已经撤销过", again["message"])
++
++    def test_undo_refused_after_retention(self):
++        result = self.archive_once()
++        item = result["items"][0]
++        self.backdate_log(settings.archive_undo_days() + 1)
++        outcome = archive_view.undo_now(log_id=item["log_id"])
++        self.assertFalse(outcome["ok"])
++        self.assertTrue(outcome.get("expired"))
++        self.assertIn("超过撤销保留期", outcome["error"])
++        self.assertEqual(len(db.list_bookmark_files()), 1, "超期不动数据")
++        self.assertTrue(os.path.exists(self.box.abs_of(item["rel_path"])))
++
++    def test_undo_missing_record(self):
++        outcome = archive_view.undo_now(log_id=999)
++        self.assertFalse(outcome["ok"])
++        self.assertIn("已不存在", outcome["error"])
++
++    def test_undo_without_target(self):
++        outcome = archive_view.undo_now()
++        self.assertFalse(outcome["ok"])
++
++    def test_undo_keep_files(self):
++        result = self.archive_once()
++        item = result["items"][0]
++        outcome = archive_view.undo_now(log_id=item["log_id"], delete_files=False)
++        self.assertTrue(outcome["ok"], outcome)
++        self.assertEqual(db.list_bookmark_files(), [])
++        self.assertTrue(os.path.exists(self.box.abs_of(item["rel_path"])),
++                        "delete_files=False 时副本保留")
++
++    def test_undo_inventory_attachment(self):
++        db.add_inventory("数据线", 1)
++        item_id = db.list_inventory()[0]["id"]
++        result = self.archive_once(["说明书.pdf"], kind="inventory_attachment",
++                                   item_id=item_id)
++        entry = result["items"][0]
++        self.assertEqual(len(db.list_inventory_attachments(item_id)), 1)
++        outcome = archive_view.undo_now(log_id=entry["log_id"])
++        self.assertTrue(outcome["ok"], outcome)
++        self.assertEqual(db.list_inventory_attachments(item_id), [])
++        self.assertFalse(os.path.exists(self.box.abs_of(entry["rel_path"])))
++
++
++# ---------------------------------------------------------------
++# 对话框接线
++# ---------------------------------------------------------------
++
++class ArchiveDialogTests(unittest.TestCase):
++
++    def setUp(self):
++        self.box = Sandbox().__enter__()
++        db.init_db()
++        archive_view._OPEN_VIEWS.clear()
++        self.page = FakePage()
++        from ui import skin as skin_mod
++        self.skin = skin_mod.current()
++
++    def tearDown(self):
++        archive_view._OPEN_VIEWS.clear()
++        self.box.__exit__()
++
++    def archive_once(self, names=("报告.pdf",)):
++        paths = [self.box.source(name) for name in names]
++        return archive.archive_files(paths, "bookmark_file")
++
++    def open_dialog(self, on_changed=None):
++        return archive_view.open_archive_dialog(self.page, self.skin,
++                                                on_changed=on_changed)
++
++    def test_dialog_structure_and_empty_state(self):
++        dlg = self.open_dialog()
++        self.assertIn(dlg, self.page.opened)
++        self.assertIn("归档记录", texts(dlg))
++        self.assertTrue(any("还没有归档记录" in (t or "") for t in texts(dlg)))
++        hint = [t for t in texts(dlg) if "撤销保留期" in (t or "")]
++        self.assertEqual(len(hint), 1)
++        self.assertIn(str(archive.retention_days()), hint[0])
++
++    def test_dialog_lists_records_with_undo_buttons(self):
++        self.archive_once(["a.txt", "b.txt"])
++        dlg = self.open_dialog()
++        self.assertIn("a.txt", texts(dlg))
++        self.assertIn("b.txt", texts(dlg))
++        self.assertEqual(len(buttons(dlg, "撤销")), 2)
++        self.assertEqual(len(buttons(dlg, "撤销整批")), 1)
++        self.assertTrue(any("收藏夹 · 文件" in (t or "") for t in texts(dlg)))
++
++    def test_click_undo_single(self):
++        result = self.archive_once()
++        dlg = self.open_dialog()
++        buttons(dlg, "撤销")[0].on_click(None)
++        self.assertEqual(db.list_bookmark_files(), [], "点撤销后记录被删")
++        self.assertTrue(db.get_archive_log(result["items"][0]["log_id"])["undone_at"])
++        self.assertIsNotNone(self.page.snack_bar)
++        self.assertIn("已撤销", self.page.snack_bar.content.value)
++
++    def test_click_undo_batch(self):
++        result = self.archive_once(["a.txt", "b.txt"])
++        self.open_dialog()
++        dlg = self.page.opened[-1]
++        buttons(dlg, "撤销整批")[0].on_click(None)
++        self.assertEqual(db.list_bookmark_files(), [])
++        undone = [r for r in db.list_archive_batch(result["batch_id"], include_undone=True)
++                  if r["undone_at"]]
++        self.assertEqual(len(undone), 2)
++
++    def test_toggle_shows_undone_records(self):
++        result = self.archive_once()
++        archive_view.undo_now(batch_id=result["batch_id"])
++        dlg = self.open_dialog()
++        self.assertNotIn("已撤销", texts(dlg))
++        switch = find(dlg, ft.Switch)[0]
++        switch.value = True
++        switch.on_change(None)
++        self.assertIn("已撤销", texts(dlg))
++        self.assertEqual(buttons(dlg, "撤销"), [], "已撤销行不再提供撤销")
++
++    def test_on_changed_called_after_undo(self):
++        self.archive_once()
++        calls = []
++        dlg = self.open_dialog(on_changed=lambda: calls.append(1))
++        buttons(dlg, "撤销")[0].on_click(None)
++        self.assertEqual(calls, [1])
++
++    def test_refresh_views_updates_open_dialog(self):
++        result = self.archive_once()
++        dlg = self.open_dialog()
++        self.assertIn("报告.pdf", texts(dlg))
++        archive_view.undo_now(batch_id=result["batch_id"])
++        archive_view.refresh_views()
++        self.assertNotIn("报告.pdf", texts(dlg))
++        self.assertNotIn("报告.pdf", texts(self.page.opened[-1]))
++
++
++# ---------------------------------------------------------------
++# toast 动作
++# ---------------------------------------------------------------
++
++class ToastActionTests(unittest.TestCase):
++
++    def setUp(self):
++        self.box = Sandbox().__enter__()
++        db.init_db()
++        self.page = FakePage()
++
++    def tearDown(self):
++        self.box.__exit__()
++
++    def test_default_success_toast_duration(self):
++        components.toast(self.page, "已归档")
++        self.assertEqual(self.page.snack_bar.duration, 3000)
++        self.assertIsNone(self.page.snack_bar.action)
++
++    def test_action_toast_keeps_eight_seconds(self):
++        fired = []
++        components.toast(self.page, "已归档 2 个文件", action_label="撤销",
++                         on_action=lambda: fired.append(1))
++        self.assertEqual(self.page.snack_bar.action, "撤销")
++        self.assertEqual(self.page.snack_bar.duration, 8000)
++        self.page.snack_bar.on_action(None)
++        self.assertEqual(fired, [1])
++
++    def test_error_toast_keeps_six_seconds(self):
++        components.toast(self.page, "失败了", kind="error")
++        self.assertEqual(self.page.snack_bar.duration, 6000)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/ui/archive_view.py b/ui/archive_view.py
+new file mode 100644
+index 0000000..d7fc7ec
+--- /dev/null
++++ b/ui/archive_view.py
+@@ -0,0 +1,331 @@
++"""
++ui/archive_view.py — 归档记录视图与撤销入口（需求 v1.3 §12.4 / M3 交接 §4.1）
++
++职责：
++  1. record_view() / group_records()：把 archive_log 行转成可直接渲染的文案
++     （文件名、类型、大小、时间、已撤销 / 超期状态），纯逻辑，可单测；
++  2. undo_now()：按撤销保留期校验后再撤销单条 / 整批（archive.undo_archive /
++     undo_batch），返回可直接 toast 的文案；
++  3. open_archive_dialog()：设置页「归档记录」打开的对话框——单条撤销、
++     按批次撤销、显示已撤销状态、切换「显示已撤销」；打开时顺带按保留期清理日志行。
++
++约定：
++  - 导航已有 6 项（900px 最小宽再塞第 7 个 Tab 会挤），归档记录做成设置页入口 +
++    对话框，不新开导航项；页面 build(page) 契约不变；
++  - 撤销只删业务记录与 attachments/archive/ 下的副本，源文件从不碰（同 archive.py）；
++  - 保留期取 settings.archive_undo_days()，超期记录仍留在列表里但不可撤销；
++  - 不 import PySide6；只依赖 flet 控件与 db / archive / settings。
++"""
++
++from __future__ import annotations
++
++import flet as ft
++
++import db
++import settings
++from services import archive
++from ui import components
++
++KIND_TEXT = {
++    "bookmark_file": "收藏夹 · 文件",
++    "inventory_attachment": "库存附件",
++}
++STATE_TEXT = {
++    "active": "可撤销",
++    "undone": "已撤销",
++    "expired": "超过保留期",
++    "target_missing": "目标已删除",
++}
++
++# 打开中的记录视图：page -> refresh()，仅供「小窗 toast 撤销」后同步刷新用
++_OPEN_VIEWS = {}
++
++
++# ---------------------------------------------------------------
++# 纯逻辑：记录 → 文案
++# ---------------------------------------------------------------
++
++def size_text(size) -> str:
++    try:
++        value = int(size or 0)
++    except (TypeError, ValueError):
++        return ""
++    if value < 1024:
++        return "%d B" % value
++    if value < 1024 * 1024:
++        return "%.0f KB" % (value / 1024.0)
++    if value < 1024 * 1024 * 1024:
++        return "%.1f MB" % (value / (1024.0 * 1024))
++    return "%.2f GB" % (value / (1024.0 ** 3))
++
++
++def when_text(created_at, with_year=False) -> str:
++    """'2026-12-30T10:20:33' → '12-30 10:20'（with_year=True 保留年份）。"""
++    text = str(created_at or "").strip()
++    day, _, rest = text.partition("T")
++    if not rest:
++        day, _, rest = text.partition(" ")
++    hhmm = rest[:5]
++    if with_year:
++        return ("%s %s" % (day, hhmm)).strip()
++    short = day[5:] if len(day) >= 10 else day
++    return ("%s %s" % (short, hhmm)).strip()
++
++
++def record_view(row, now=None, days=None) -> dict:
++    """单条归档记录 → 渲染用文案（state: active / undone / expired / target_missing）。"""
++    row = dict(row or {})
++    undone = bool(row.get("undone_at"))
++    target_exists = row.get("target_exists")
++    created = row.get("created_at")
++    if undone:
++        state = "undone"
++    elif target_exists in (0, False):
++        state = "target_missing"          # 业务记录已被删（如库存物品级联）
++    elif not archive.within_retention(created, now=now, days=days):
++        state = "expired"
++    else:
++        state = "active"
++    return {
++        "log_id": row.get("id"),
++        "batch_id": row.get("batch_id") or "",
++        "kind": row.get("kind"),
++        "kind_text": KIND_TEXT.get(row.get("kind"), "归档文件"),
++        "name": row.get("original_name") or "未命名文件",
++        "size": int(row.get("size") or 0),
++        "size_text": size_text(row.get("size")),
++        "when": when_text(created),
++        "when_full": when_text(created, with_year=True),
++        "undone": undone,
++        "state": state,
++        "state_text": STATE_TEXT[state],
++        "can_undo": state in ("active", "target_missing"),
++    }
++
++
++def group_records(rows, now=None, days=None) -> list:
++    """按 batch_id 分组（保持传入顺序），供「撤销整批」与分组展示。"""
++    groups, order = {}, []
++    for row in rows or []:
++        item = record_view(row, now=now, days=days)
++        key = item["batch_id"] or ("log-%s" % item["log_id"])
++        group = groups.get(key)
++        if group is None:
++            group = {"batch_id": item["batch_id"], "when": item["when"],
++                     "records": [], "kinds": []}
++            groups[key] = group
++            order.append(key)
++        group["records"].append(item)
++        if item["kind_text"] not in group["kinds"]:
++            group["kinds"].append(item["kind_text"])
++
++    out = []
++    for key in order:
++        group = groups[key]
++        active = [r for r in group["records"] if r["can_undo"]]
++        undone = [r for r in group["records"] if r["undone"]]
++        out.append({
++            "batch_id": group["batch_id"],
++            "when": group["when"],
++            "kind_text": " / ".join(group["kinds"]),
++            "records": group["records"],
++            "count": len(group["records"]),
++            "active": len(active),
++            "undone": len(undone),
++            "can_batch": bool(group["batch_id"]) and bool(active) and len(group["records"]) > 1,
++            "summary": "%s · %d 个文件 · %s" % (
++                " / ".join(group["kinds"]), len(group["records"]), group["when"]),
++        })
++    return out
++
++
++# ---------------------------------------------------------------
++# 撤销：保留期校验 + 服务调用
++# ---------------------------------------------------------------
++
++def _undo_message(result, single) -> str:
++    count = int(result.get("undone") or 0)
++    missing = int(result.get("targets_missing") or 0)
++    text = "已撤销 %d 个归档文件" % count if not single else "已撤销这条归档"
++    if missing:
++        text += "（其中 %d 条目标已不存在）" % missing
++    return text
++
++
++def undo_now(log_id=None, batch_id=None, delete_files=True, now=None) -> dict:
++    """按撤销保留期校验后撤销单条 / 整批。
++
++    返回 {ok, message, error, already, result}；不抛异常（文案可直接 toast）。
++    """
++    if not batch_id and log_id in (None, ""):
++        return {"ok": False, "error": "没有指定要撤销的记录"}
++    try:
++        rows = (db.list_archive_batch(batch_id, include_undone=True) if batch_id
++                else [db.get_archive_log(log_id)])
++    except Exception as exc:
++        return {"ok": False, "error": "读取归档记录失败：%s" % exc}
++    rows = [r for r in rows if r]
++    if not rows:
++        return {"ok": False, "error": "归档记录已不存在"}
++
++    pending = [r for r in rows if not r["undone_at"]]
++    if not pending:
++        return {"ok": True, "already": True, "result": None,
++                "message": "这批归档已经撤销过了"}
++
++    days = archive.retention_days()
++    if any(not archive.within_retention(r["created_at"], now=now, days=days)
++           for r in pending):
++        return {"ok": False, "expired": True,
++                "error": "已超过撤销保留期（%d 天），记录仍保留，文件未改动" % days}
++
++    try:
++        result = (archive.undo_batch(batch_id) if batch_id
++                  else archive.undo_archive(log_id, delete_files=delete_files))
++    except archive.ArchiveError as exc:
++        return {"ok": False, "error": str(exc)}
++    except Exception as exc:                # 磁盘 / 库异常：源文件不动
++        return {"ok": False, "error": "撤销失败：%s" % (exc or exc.__class__.__name__)}
++
++    if result.get("already_undone"):
++        return {"ok": True, "already": True, "result": result,
++                "message": "这批归档已经撤销过了"}
++    return {"ok": True, "result": result,
++            "message": _undo_message(result, single=not batch_id)}
++
++
++# ---------------------------------------------------------------
++# 对话框
++# ---------------------------------------------------------------
++
++def refresh_views():
++    """刷新所有打开中的归档记录视图（小窗 toast 撤销后同步）。"""
++    for refresh in list(_OPEN_VIEWS.values()):
++        try:
++            refresh()
++        except Exception:
++            pass
++
++
++def _toggle_row(skin, on_change):
++    switch = ft.Switch(value=False, active_color=skin.accent, on_change=on_change)
++    return ft.Row([ft.Text("显示已撤销", size=11, color=skin.text3), switch],
++                  spacing=6, tight=True), switch
++
++
++def open_archive_dialog(page, skin, on_changed=None, limit=100):
++    """打开「归档记录」对话框；返回对话框对象（便于测试）。
++
++    on_changed: 撤销成功后的回调（设置页/收藏夹等自行刷新统计）。
++    """
++    limit = max(1, int(limit))
++    list_col = ft.Column(spacing=12)
++    hint = ft.Text("", size=11, color=skin.text3)
++
++    try:
++        archive.purge_expired()             # 保留期先到者为准：超期只清日志行
++    except Exception:
++        pass
++
++    def rows(include_undone):
++        return archive.list_records(limit=limit, include_undone=include_undone)
++
++    def do_undo(log_id=None, batch_id=None):
++        outcome = undo_now(log_id=log_id, batch_id=batch_id)
++        if outcome.get("ok"):
++            components.toast(page, outcome.get("message") or "已撤销")
++            if on_changed:
++                try:
++                    on_changed()
++                except Exception:
++                    pass
++            refresh_views()
++        else:
++            components.toast(page, outcome.get("error") or "撤销失败", kind="error")
++        refresh()
++
++    def record_row(item):
++        color = skin.text if item["state"] == "active" else skin.text3
++        controls = [
++            ft.Column([
++                ft.Text(item["name"], size=13, color=color, max_lines=1,
++                        overflow=ft.TextOverflow.ELLIPSIS, width=330),
++                ft.Text("%s · %s" % (item["kind_text"], item["size_text"]),
++                        size=11, color=skin.text3),
++            ], spacing=1, expand=True, tight=True),
++            ft.Text(item["state_text"], size=11, color=color),
++        ]
++        if item["can_undo"]:
++            controls.append(ft.TextButton(
++                "撤销", on_click=lambda e, i=item["log_id"]: do_undo(log_id=i),
++                style=ft.ButtonStyle(color=skin.accent)))
++        return ft.Row(controls, spacing=10,
++                      vertical_alignment=ft.CrossAxisAlignment.CENTER)
++
++    def group_block(group):
++        head = [ft.Text(group["summary"], size=12, color=skin.text2),
++                ft.Container(expand=True)]
++        if group["can_batch"] and group["active"]:
++            head.append(ft.TextButton(
++                "撤销整批",
++                on_click=lambda e, b=group["batch_id"]: do_undo(batch_id=b),
++                style=ft.ButtonStyle(color=skin.danger)))
++        return ft.Container(
++            bgcolor=skin.input_bg, border_radius=skin.radius_row,
++            padding=ft.padding.symmetric(horizontal=12, vertical=10),
++            content=ft.Column([
++                ft.Row(head, spacing=8,
++                       vertical_alignment=ft.CrossAxisAlignment.CENTER),
++                ft.Column([record_row(r) for r in group["records"]], spacing=4),
++            ], spacing=6, tight=True))
++
++    def on_toggle(e):
++        refresh()
++
++    toggle_row, toggle_switch = _toggle_row(skin, on_toggle)
++
++    def refresh():
++        groups = group_records(rows(bool(toggle_switch.value)))
++        if groups:
++            list_col.controls = [group_block(g) for g in groups]
++        else:
++            list_col.controls = [ft.Text(
++                "还没有归档记录。拖文件到悬浮小窗即可归档，撤销入口也会出现在这里。",
++                size=12, color=skin.text3)]
++        hint.value = ("撤销保留期 %d 天 · 最多显示 %d 条；超期只清理记录，不删文件"
++                      % (archive.retention_days(), limit))
++        try:
++            page.update()
++        except Exception:
++            pass
++
++    def close(e=None):
++        _OPEN_VIEWS.pop(page, None)
++        dlg.open = False
++        try:
++            page.update()
++        except Exception:
++            pass
++
++    dlg = ft.AlertDialog(
++        modal=True, bgcolor=skin.dialog,
++        shape=ft.RoundedRectangleBorder(radius=20),
++        title=ft.Row([
++            ft.Text("归档记录", size=16, weight=ft.FontWeight.W_600, color=skin.text),
++            ft.Container(expand=True),
++            toggle_row,
++        ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
++        content=ft.Container(
++            width=580, height=380,
++            content=ft.Column([list_col, hint], spacing=10,
++                              scroll=ft.ScrollMode.AUTO, expand=True)),
++        actions=[ft.TextButton("关闭", on_click=close)],
++    )
++
++    _OPEN_VIEWS[page] = refresh
++    refresh()
++    try:
++        page.open(dlg)
++    except Exception:
++        pass
++    return dlg
+diff --git a/ui/components.py b/ui/components.py
+index 30b5218..1c599d5 100644
+--- a/ui/components.py
++++ b/ui/components.py
+@@ -335,8 +335,13 @@ def empty_state(skin, icon, title, desc, action_label=None, on_action=None):
+     )
+ 
+ 
+-def toast(page, message, kind="success", action_label=None, on_action=None):
+-    """SnackBar：成功金底深字 / 失败赤陶白字 / 提示对话框色。"""
++def toast(page, message, kind="success", action_label=None, on_action=None,
++          duration=None):
++    """SnackBar：成功金底深字 / 失败赤陶白字 / 提示对话框色。
++
++    action_label + on_action：带动作按钮的 toast（如归档后的「撤销」）；
++    有动作时默认停留 8 秒，给用户反应时间。
++    """
+     skin = _toast_skin(page)
+     if kind == "error":
+         bg, fg, close = skin.danger, "#FFFFFF", True
+@@ -344,9 +349,11 @@ def toast(page, message, kind="success", action_label=None, on_action=None):
+         bg, fg, close = skin.accent, skin.on_accent, False
+     else:
+         bg, fg, close = skin.dialog, skin.text, False
++    if duration is None:
++        duration = 6000 if kind == "error" else (8000 if action_label else 3000)
+     page.snack_bar = ft.SnackBar(
+         content=ft.Text(message, color=fg, size=12),
+-        bgcolor=bg, duration=3000 if kind != "error" else 6000,
++        bgcolor=bg, duration=duration,
+         show_close_icon=close,
+         action=action_label, on_action=(lambda e: on_action()) if on_action else None,
+     )
+-- 
+2.47.3
+

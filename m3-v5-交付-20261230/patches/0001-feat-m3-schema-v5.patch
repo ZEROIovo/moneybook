@@ -1,0 +1,1879 @@
+From 5ffe8d1b36cff933d592789fbe660fcd6514ea2c Mon Sep 17 00:00:00 2001
+From: traeagent <traeagent@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:00:40 +0800
+Subject: [PATCH 1/6] =?UTF-8?q?feat(m3):=20=E8=A1=A5=20schema=20v5=20?=
+ =?UTF-8?q?=E5=9B=9B=E5=BC=A0=E8=A1=A8=E7=9A=84=E6=95=B0=E6=8D=AE=E5=B1=82?=
+ =?UTF-8?q?=E4=B8=8E=E6=9C=8D=E5=8A=A1=E5=B1=82?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- db.py：todo 增删改查（done_at 同步、无到期日排最后、todo_stats）；
+  bookmark_file / inventory_attachment / archive_log 的 CRUD、
+  target_exists 左连接、单条与整批 undone_at 标记、保留期清理；
+  add_archive_record 为归档唯一写入口，业务记录与日志同事务
+- services/archive.py：拖入归档（SHA-256 + 字节数复核、.part 原子改名、
+  同名改名、拒收可执行/文件夹、单文件/单次上限、查重、失败不留孤儿副本）；
+  按 batch_id 整批撤销或单条撤销，删记录与副本但不碰源文件
+- settings.py：archive_* 设置键与类型化读取（设置页 UI 另行排期）
+- tests：新增 test_m3_todo（15 例）与 test_m3_archive（35 例），
+  全量 291 例通过
+---
+ db.py                    | 531 +++++++++++++++++++++++++++++++++++-
+ services/archive.py      | 426 +++++++++++++++++++++++++++++
+ settings.py              |  92 +++++++
+ tests/test_m3_archive.py | 574 +++++++++++++++++++++++++++++++++++++++
+ tests/test_m3_todo.py    | 164 +++++++++++
+ 5 files changed, 1786 insertions(+), 1 deletion(-)
+ create mode 100644 services/archive.py
+ create mode 100644 tests/test_m3_archive.py
+ create mode 100644 tests/test_m3_todo.py
+
+diff --git a/db.py b/db.py
+index 93aeeec..6a33c3e 100644
+--- a/db.py
++++ b/db.py
+@@ -27,7 +27,7 @@ import sys
+ import time
+ from collections import Counter
+ from contextlib import contextmanager
+-from datetime import date, datetime
++from datetime import date, datetime, timedelta
+ 
+ import db_migrations
+ from services import attachments as attachment_service
+@@ -1132,6 +1132,535 @@ def delete_bookmark(id_):
+         c.execute("DELETE FROM bookmark WHERE id=?", (id_,))
+ 
+ 
++# ---------------------------------------------------------------
++# v5：待办（todo）—— 仅供仪表盘与小部件，不扩成第五模块（ADR-013 §2.3.1）
++# ---------------------------------------------------------------
++
++TODO_TEXT_MAX = 200
++TODO_FIELDS = ("text", "due_date", "done")
++
++
++def _normalize_todo_text(value):
++    text = str(value).strip() if value is not None else ""
++    if not text:
++        raise ValidationError("待办内容不能为空")
++    if len(text) > TODO_TEXT_MAX:
++        raise ValidationError("待办内容不能超过 %d 个字符" % TODO_TEXT_MAX)
++    return text
++
++
++def _parse_flag(value):
++    """布尔入参归一：接受 True/False、1/0 与 '1'/'true'/'on'。"""
++    if isinstance(value, str):
++        return value.strip().lower() in ("1", "true", "yes", "on")
++    return bool(value)
++
++
++def add_todo(text, due_date=None):
++    """新增待办，返回 id。`due_date` 为空 = 无到期日（列表里排最后）。"""
++    text = _normalize_todo_text(text)
++    due = parse_date(due_date) if due_date not in (None, "") else None
++    with transaction() as c:
++        cur = c.execute(
++            "INSERT INTO todo(text, due_date, done, created_at, done_at) VALUES (?,?,0,?,NULL)",
++            (text, due, datetime.now().isoformat(timespec="seconds")))
++        return cur.lastrowid
++
++
++def update_todo(id_, **fields):
++    """编辑待办（text / due_date / done）；done 变化时同步 done_at。返回是否命中行。"""
++    if not fields:
++        return False
++    unknown = sorted(set(fields) - set(TODO_FIELDS))
++    if unknown:
++        raise ValidationError("不支持的字段：%s" % "、".join(unknown))
++
++    data = {}
++    for key, value in fields.items():
++        if key == "text":
++            data["text"] = _normalize_todo_text(value)
++        elif key == "due_date":
++            data["due_date"] = parse_date(value) if value not in (None, "") else None
++        else:
++            data["done"] = 1 if _parse_flag(value) else 0
++
++    with transaction() as c:
++        row = c.execute("SELECT done, done_at FROM todo WHERE id=?", (id_,)).fetchone()
++        if not row:
++            return False
++        if "done" in data:
++            if data["done"]:
++                # 重复勾选不改写首次完成时刻
++                data["done_at"] = row["done_at"] or datetime.now().isoformat(timespec="seconds")
++            else:
++                data["done_at"] = None
++        assignments = ", ".join("%s=?" % k for k in data)
++        c.execute("UPDATE todo SET %s WHERE id=?" % assignments, list(data.values()) + [id_])
++        return True
++
++
++def set_todo_done(id_, done=True):
++    """勾选 / 取消勾选；返回是否命中行。"""
++    return update_todo(id_, done=done)
++
++
++def get_todo(id_):
++    with conn() as c:
++        row = c.execute("SELECT * FROM todo WHERE id=?", (id_,)).fetchone()
++    return dict(row) if row else None
++
++
++def list_todos(include_done=False, limit=None):
++    """待办列表：未完成按到期日升序、无到期日排最后（命中 idx_todo_open）。
++
++    limit 供仪表盘 / 小部件只取前 3 条；已完成的默认不返回。
++    """
++    sql = "SELECT * FROM todo"
++    if not include_done:
++        sql += " WHERE done = 0"
++    sql += (" ORDER BY done ASC, "
++            "CASE WHEN due_date IS NULL OR due_date = '' THEN 1 ELSE 0 END, "
++            "due_date ASC, id ASC")
++    args = []
++    if limit:
++        sql += " LIMIT ?"
++        args.append(max(1, int(limit)))
++    with conn() as c:
++        rows = c.execute(sql, args).fetchall()
++    return [dict(r) for r in rows]
++
++
++def todo_stats():
++    """待办计数：{open, done, total}（小部件「3/5」用）。"""
++    with conn() as c:
++        row = c.execute(
++            "SELECT COUNT(*) AS n, "
++            "COALESCE(SUM(CASE WHEN done = 1 THEN 1 ELSE 0 END), 0) AS d FROM todo"
++        ).fetchone()
++    total, done = int(row["n"]), int(row["d"])
++    return {"open": total - done, "done": done, "total": total}
++
++
++def delete_todo(id_):
++    with transaction() as c:
++        cur = c.execute("DELETE FROM todo WHERE id=?", (id_,))
++        return cur.rowcount > 0
++
++
++# ---------------------------------------------------------------
++# v5：收藏夹文件 / 库存附件 / 归档日志（ADR-013 §2.3.2–§2.3.5）
++#
++# 三张表只由本模块与 services/archive.py 写入：
++#   - add_bookmark_file / add_inventory_attachment 是「已有文件登记」的原子操作；
++#   - add_archive_record 是拖入归档的唯一写入口，业务记录与 archive_log **同事务**写入。
++# 相对路径统一走 services.attachments.normalize_rel()，只接受 attachments/ 下的 POSIX 路径。
++# ---------------------------------------------------------------
++
++ARCHIVE_KINDS = ("bookmark_file", "inventory_attachment")
++ARCHIVE_MODES = ("copy", "move")
++
++_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
++
++
++def _normalize_sha256(value):
++    text = str(value or "").strip()
++    if not _SHA256_RE.match(text):
++        raise ValidationError("sha256 必须是 64 位十六进制字符串")
++    return text.lower()
++
++
++def _normalize_size(value):
++    if isinstance(value, bool):
++        raise ValidationError("文件大小必须是整数")
++    try:
++        size = int(value)
++    except (TypeError, ValueError):
++        raise ValidationError("文件大小必须是整数：%s" % value)
++    if size < 0:
++        raise ValidationError("文件大小不能为负")
++    return size
++
++
++def _normalize_file_name(value):
++    text = str(value).strip() if value is not None else ""
++    if not text:
++        raise ValidationError("文件名不能为空")
++    return text
++
++
++def _normalize_mime(value):
++    text = str(value).strip() if value else ""
++    return text or None
++
++
++def _normalize_archive_rel(rel):
++    normalized = attachment_service.normalize_rel(rel)
++    if normalized is None:
++        raise ValidationError("附件路径非法（必须是 attachments/ 下的相对路径）：%s" % rel)
++    return normalized
++
++
++def _normalize_item_id(value):
++    if isinstance(value, bool):
++        raise ValidationError("库存物品 ID 不合法")
++    try:
++        item_id = int(value)
++    except (TypeError, ValueError):
++        raise ValidationError("库存物品 ID 不合法：%s" % value)
++    if item_id <= 0:
++        raise ValidationError("库存物品 ID 不合法：%s" % value)
++    return item_id
++
++
++def _parse_archive_kind(value):
++    if value not in ARCHIVE_KINDS:
++        raise ValidationError("归档类型只能是 bookmark_file 或 inventory_attachment")
++    return value
++
++
++def _parse_archive_mode(value):
++    value = str(value or "").strip().lower()
++    if value not in ARCHIVE_MODES:
++        raise ValidationError("归档模式只能是 copy 或 move")
++    return value
++
++
++def _normalize_batch_id(value):
++    text = str(value or "").strip()
++    if not text:
++        raise ValidationError("batch_id 不能为空")
++    return text
++
++
++def _normalize_target_id(value):
++    if value in (None, ""):
++        return None
++    try:
++        return int(value)
++    except (TypeError, ValueError):
++        raise ValidationError("归档目标 ID 不合法：%s" % value)
++
++
++def _archive_now():
++    return datetime.now().isoformat(timespec="seconds")
++
++
++# ---------- 收藏夹文件 ----------
++
++BOOKMARK_FILE_FIELDS = ("title", "tags", "mime")
++
++
++def _insert_bookmark_file(c, rel, original_name, size, sha256, mime, title, tags, now):
++    cur = c.execute(
++        "INSERT INTO bookmark_file(title, rel_path, original_name, size, sha256, mime, "
++        "tags, created_at) VALUES (?,?,?,?,?,?,?,?)",
++        (_normalize_text(title), rel, original_name, size, sha256, mime,
++         normalize_tags(tags), now))
++    return cur.lastrowid
++
++
++def add_bookmark_file(rel_path, original_name, size, sha256, mime=None,
++                      title=None, tags=None):
++    """登记一条收藏夹文件记录（文件已存在于 attachments/ 下），返回 id。"""
++    values = (_normalize_archive_rel(rel_path), _normalize_file_name(original_name),
++              _normalize_size(size), _normalize_sha256(sha256), _normalize_mime(mime))
++    with transaction() as c:
++        return _insert_bookmark_file(c, values[0], values[1], values[2], values[3],
++                                     values[4], title, tags, _archive_now())
++
++
++def get_bookmark_file(id_):
++    with conn() as c:
++        row = c.execute("SELECT * FROM bookmark_file WHERE id=?", (id_,)).fetchone()
++    return dict(row) if row else None
++
++
++def list_bookmark_files(keyword=None, tag=None, limit=None, offset=0):
++    """收藏夹「文件」视图：按创建时间倒序；keyword 匹配标题/原名/标签。"""
++    where, args = [], []
++    if keyword:
++        like = "%%%s%%" % keyword
++        where.append("(title LIKE ? OR original_name LIKE ? OR tags LIKE ?)")
++        args += [like, like, like]
++    if tag:
++        tag_text = normalize_tags(tag)
++        if tag_text:
++            where.append("(',' || REPLACE(tags, ' ', '') || ',') LIKE ?")
++            args.append("%," + tag_text + ",%")
++    sql = "SELECT * FROM bookmark_file"
++    if where:
++        sql += " WHERE " + " AND ".join(where)
++    sql += " ORDER BY created_at DESC, id DESC"
++    if limit:
++        sql += " LIMIT ? OFFSET ?"
++        args += [int(limit), max(0, int(offset or 0))]
++    with conn() as c:
++        rows = c.execute(sql, args).fetchall()
++    return [dict(r) for r in rows]
++
++
++def update_bookmark_file(id_, **fields):
++    """编辑展示信息（title / tags / mime）；文件与校验值不可改。返回是否命中行。"""
++    if not fields:
++        return False
++    unknown = sorted(set(fields) - set(BOOKMARK_FILE_FIELDS))
++    if unknown:
++        raise ValidationError("不支持的字段：%s" % "、".join(unknown))
++    data = {}
++    for key, value in fields.items():
++        if key == "title":
++            data[key] = _normalize_text(value)
++        elif key == "tags":
++            data[key] = normalize_tags(value)
++        else:
++            data[key] = _normalize_mime(value)
++    assignments = ", ".join("%s=?" % k for k in data)
++    with transaction() as c:
++        cur = c.execute("UPDATE bookmark_file SET %s WHERE id=?" % assignments,
++                        list(data.values()) + [id_])
++        return cur.rowcount > 0
++
++
++def delete_bookmark_file(id_, delete_file=False):
++    """删除记录，返回其相对路径（无则 None）；默认保留磁盘文件。"""
++    with transaction() as c:
++        row = c.execute("SELECT rel_path FROM bookmark_file WHERE id=?", (id_,)).fetchone()
++        c.execute("DELETE FROM bookmark_file WHERE id=?", (id_,))
++    rel = row["rel_path"] if row else None
++    if rel and delete_file:
++        attachment_service.delete(rel, ATTACHMENTS_DIR)
++    return rel
++
++
++def find_bookmark_files_by_sha(sha256):
++    """按 SHA-256 查重（归档前「已归档过」提示）。"""
++    sha = _normalize_sha256(sha256)
++    with conn() as c:
++        rows = c.execute(
++            "SELECT * FROM bookmark_file WHERE sha256=? ORDER BY created_at DESC, id DESC",
++            (sha,)).fetchall()
++    return [dict(r) for r in rows]
++
++
++# ---------- 库存附件 ----------
++
++def get_inventory_item(id_):
++    """读单个库存物品（归档前确认目标物品仍存在）。"""
++    with conn() as c:
++        row = c.execute("SELECT * FROM inventory WHERE id=?",
++                        (_normalize_item_id(id_),)).fetchone()
++    return dict(row) if row else None
++
++
++def _insert_inventory_attachment(c, item_id, rel, original_name, size, sha256, mime, now):
++    item_id = _normalize_item_id(item_id)
++    if not c.execute("SELECT 1 FROM inventory WHERE id=?", (item_id,)).fetchone():
++        raise ValidationError("库存物品不存在：%s" % item_id)
++    cur = c.execute(
++        "INSERT INTO inventory_attachment(item_id, rel_path, original_name, size, sha256, "
++        "mime, created_at) VALUES (?,?,?,?,?,?,?)",
++        (item_id, rel, original_name, size, sha256, mime, now))
++    return cur.lastrowid
++
++
++def add_inventory_attachment(item_id, rel_path, original_name, size, sha256, mime=None):
++    """给库存物品挂一个附件（文件已存在于 attachments/ 下），返回 id。
++
++    物品不存在时抛 ValidationError；删物品会级联删本行，但磁盘文件不删（ADR-013 §2.3.4）。
++    """
++    values = (_normalize_archive_rel(rel_path), _normalize_file_name(original_name),
++              _normalize_size(size), _normalize_sha256(sha256), _normalize_mime(mime))
++    with transaction() as c:
++        return _insert_inventory_attachment(c, item_id, values[0], values[1], values[2],
++                                            values[3], values[4], _archive_now())
++
++
++def get_inventory_attachment(id_):
++    with conn() as c:
++        row = c.execute("SELECT * FROM inventory_attachment WHERE id=?", (id_,)).fetchone()
++    return dict(row) if row else None
++
++
++def list_inventory_attachments(item_id=None):
++    sql = "SELECT * FROM inventory_attachment"
++    args = []
++    if item_id is not None:
++        sql += " WHERE item_id = ?"
++        args.append(_normalize_item_id(item_id))
++    sql += " ORDER BY created_at DESC, id DESC"
++    with conn() as c:
++        rows = c.execute(sql, args).fetchall()
++    return [dict(r) for r in rows]
++
++
++def count_inventory_attachments(item_id):
++    with conn() as c:
++        row = c.execute("SELECT COUNT(*) AS n FROM inventory_attachment WHERE item_id=?",
++                        (_normalize_item_id(item_id),)).fetchone()
++    return int(row["n"])
++
++
++def delete_inventory_attachment(id_, delete_file=False):
++    """删除附件记录，返回其相对路径（无则 None）；默认保留磁盘文件。"""
++    with transaction() as c:
++        row = c.execute("SELECT rel_path FROM inventory_attachment WHERE id=?",
++                        (id_,)).fetchone()
++        c.execute("DELETE FROM inventory_attachment WHERE id=?", (id_,))
++    rel = row["rel_path"] if row else None
++    if rel and delete_file:
++        attachment_service.delete(rel, ATTACHMENTS_DIR)
++    return rel
++
++
++def find_inventory_attachments_by_sha(sha256):
++    sha = _normalize_sha256(sha256)
++    with conn() as c:
++        rows = c.execute(
++            "SELECT * FROM inventory_attachment WHERE sha256=? "
++            "ORDER BY created_at DESC, id DESC", (sha,)).fetchall()
++    return [dict(r) for r in rows]
++
++
++# ---------- 归档日志 ----------
++
++_ARCHIVE_LOG_SELECT = (
++    "SELECT a.*, CASE a.kind "
++    "WHEN 'bookmark_file' THEN EXISTS(SELECT 1 FROM bookmark_file b WHERE b.id = a.target_id) "
++    "ELSE EXISTS(SELECT 1 FROM inventory_attachment i WHERE i.id = a.target_id) "
++    "END AS target_exists FROM archive_log a"
++)
++
++
++def add_archive_log(kind, target_id, batch_id, rel_path, original_name, size, sha256,
++                    source_path=None, mode="copy"):
++    """单独写一条归档日志（正常归档请用 add_archive_record，保证同事务）。"""
++    kind = _parse_archive_kind(kind)
++    mode = _parse_archive_mode(mode)
++    batch = _normalize_batch_id(batch_id)
++    rel = _normalize_archive_rel(rel_path)
++    name = _normalize_file_name(original_name)
++    size = _normalize_size(size)
++    sha = _normalize_sha256(sha256)
++    target_id = _normalize_target_id(target_id)
++    with transaction() as c:
++        cur = c.execute(
++            "INSERT INTO archive_log(kind, target_id, batch_id, source_path, rel_path, "
++            "original_name, size, sha256, mode, created_at, undone_at) "
++            "VALUES (?,?,?,?,?,?,?,?,?,?,NULL)",
++            (kind, target_id, batch, _normalize_text(source_path), rel, name, size, sha,
++             mode, _archive_now()))
++        return cur.lastrowid
++
++
++def add_archive_record(kind, rel_path, original_name, size, sha256, mime=None,
++                       batch_id=None, source_path=None, mode="copy", item_id=None,
++                       title=None, tags=None):
++    """拖入归档的唯一写入口：业务记录与 archive_log **同事务**写入。
++
++    返回 {"target_id": ..., "log_id": ...}；任一步失败整体回滚，不留半条记录。
++    """
++    kind = _parse_archive_kind(kind)
++    mode = _parse_archive_mode(mode)
++    batch = _normalize_batch_id(batch_id)
++    rel = _normalize_archive_rel(rel_path)
++    name = _normalize_file_name(original_name)
++    size = _normalize_size(size)
++    sha = _normalize_sha256(sha256)
++    mime = _normalize_mime(mime)
++    now = _archive_now()
++    with transaction() as c:
++        if kind == "bookmark_file":
++            target_id = _insert_bookmark_file(c, rel, name, size, sha, mime,
++                                              title, tags, now)
++        else:
++            if item_id in (None, ""):
++                raise ValidationError("库存附件必须指定物品")
++            target_id = _insert_inventory_attachment(c, item_id, rel, name, size, sha,
++                                                     mime, now)
++        cur = c.execute(
++            "INSERT INTO archive_log(kind, target_id, batch_id, source_path, rel_path, "
++            "original_name, size, sha256, mode, created_at, undone_at) "
++            "VALUES (?,?,?,?,?,?,?,?,?,?,NULL)",
++            (kind, target_id, batch, _normalize_text(source_path), rel, name, size, sha,
++             mode, now))
++        return {"target_id": target_id, "log_id": cur.lastrowid}
++
++
++def get_archive_log(id_):
++    with conn() as c:
++        row = c.execute(_ARCHIVE_LOG_SELECT + " WHERE a.id=?", (id_,)).fetchone()
++    return dict(row) if row else None
++
++
++def list_archive_log(include_undone=False, kind=None, batch_id=None,
++                     limit=50, offset=0):
++    """归档记录：默认只看未撤销的，按时间倒序；target_exists=0 表示业务记录已删除。"""
++    where, args = [], []
++    if not include_undone:
++        where.append("a.undone_at IS NULL")
++    if kind:
++        where.append("a.kind = ?")
++        args.append(_parse_archive_kind(kind))
++    if batch_id:
++        where.append("a.batch_id = ?")
++        args.append(_normalize_batch_id(batch_id))
++    sql = _ARCHIVE_LOG_SELECT
++    if where:
++        sql += " WHERE " + " AND ".join(where)
++    sql += " ORDER BY a.created_at DESC, a.id DESC"
++    if limit:
++        sql += " LIMIT ? OFFSET ?"
++        args += [int(limit), max(0, int(offset or 0))]
++    with conn() as c:
++        rows = c.execute(sql, args).fetchall()
++    return [dict(r) for r in rows]
++
++
++def list_archive_batch(batch_id, include_undone=False):
++    """同一批拖入的全部日志行（整批撤销用）。"""
++    return list_archive_log(batch_id=batch_id, include_undone=include_undone, limit=None)
++
++
++def mark_archive_undone(log_id):
++    """标记单条日志已撤销；已撤销过的返回 False（幂等）。"""
++    with transaction() as c:
++        cur = c.execute(
++            "UPDATE archive_log SET undone_at=? WHERE id=? AND undone_at IS NULL",
++            (_archive_now(), log_id))
++        return cur.rowcount > 0
++
++
++def mark_batch_undone(batch_id):
++    """标记整批已撤销，返回本次新标记的行数（幂等）。"""
++    with transaction() as c:
++        cur = c.execute(
++            "UPDATE archive_log SET undone_at=? WHERE batch_id=? AND undone_at IS NULL",
++            (_archive_now(), _normalize_batch_id(batch_id)))
++        return cur.rowcount
++
++
++def purge_archive_log(days=30, keep=50, now=None):
++    """清理过期归档日志：只删日志行，不删文件、不删业务记录。
++
++    days/keep 任一 ≤0 表示该维度不限制；两者都关闭时不删任何行。
++    """
++    now = now or datetime.now()
++    clauses, args = [], []
++    if days and int(days) > 0:
++        cutoff = (now - timedelta(days=int(days))).isoformat(timespec="seconds")
++        clauses.append("created_at < ?")
++        args.append(cutoff)
++    if keep and int(keep) > 0:
++        clauses.append(
++            "id NOT IN (SELECT id FROM archive_log ORDER BY created_at DESC, id DESC LIMIT ?)")
++        args.append(int(keep))
++    if not clauses:
++        return 0
++    with transaction() as c:
++        cur = c.execute("DELETE FROM archive_log WHERE " + " OR ".join(clauses), args)
++        return cur.rowcount
++
++
+ # ---------------------------------------------------------------
+ # 密码本（密文以 bytes 存）
+ # ---------------------------------------------------------------
+diff --git a/services/archive.py b/services/archive.py
+new file mode 100644
+index 0000000..000e1e8
+--- /dev/null
++++ b/services/archive.py
+@@ -0,0 +1,426 @@
++"""
++services/archive.py — 拖入归档与撤销（需求 v1.3 §12.4 / ADR-013 §2.3）
++
++职责：
++  1. archive_files()：「先复制校验再提交」——算 SHA-256 → 复制到 `.part` →
++     复核字节数与哈希 → 原子改名 → 业务记录与 archive_log **同事务**写入；
++     任一步失败都删副本、源文件不动。
++  2. undo_batch() / undo_archive()：按 `batch_id` 整批或按单条撤销——删业务记录、
++     删归档副本、写 `undone_at`；源文件从不碰。
++  3. list_records() / purge_expired()：归档记录列表与保留期清理（只删日志行）。
++
++约定：
++  - 归档文件放 `attachments/archive/bookmarks/YYYY/MM/` 与
++    `attachments/archive/inventory/<item_id>/`，库内只存相对路径；
++  - 校验与体积上限来自 settings 的 `archive_*`，函数参数可覆盖（供单测）；
++  - 不 import Flet / PySide6，便于 unittest 直接覆盖。
++
++返回结构（下轮 UI 直接消费）：
++  archive_files → {"batch_id", "items", "skipped", "failed", "bytes"}
++    items   已归档：[{target_id, log_id, kind, rel_path, original_name, size,
++                     sha256, mime, duplicate}]
++    skipped 校验未通过：[{path, reason}]（源文件未改动）
++    failed  复制/写库失败：[{path, reason}]（副本已清理，源文件未改动）
++  undo_* → {"batch_id", "undone", "already_undone", "targets_missing",
++            "files_removed", "files_missing", "items"}
++"""
++
++from __future__ import annotations
++
++import hashlib
++import mimetypes
++import os
++import re
++import shutil
++import uuid
++from datetime import datetime
++
++import db
++import settings
++from services import attachments
++
++# 归档根目录（相对 attachments/）
++ARCHIVE_ROOT = "archive"
++BOOKMARKS_SUBDIR = ARCHIVE_ROOT + "/bookmarks"
++INVENTORY_SUBDIR = ARCHIVE_ROOT + "/inventory"
++
++# 内置上限（settings 里的 archive_max_file_mb / archive_max_batch_mb 可覆盖）
++MAX_FILE_BYTES = 200 * 1024 * 1024
++MAX_BATCH_BYTES = 1024 * 1024 * 1024
++
++# 拒绝直接归档的类型（需求 §12.4：提示压缩为 zip 后再拖入）
++BLOCKED_EXTS = frozenset({".lnk", ".exe", ".bat", ".cmd", ".ps1", ".msi", ".com", ".scr"})
++
++# 文件名清洗（Windows 非法字符 + 保留名 + 超长）
++_NAME_MAX = 120
++_EXT_MAX = 20
++_ILLEGAL_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
++_RESERVED_NAMES = frozenset(
++    ["CON", "PRN", "AUX", "NUL"]
++    + ["COM%d" % i for i in range(1, 10)]
++    + ["LPT%d" % i for i in range(1, 10)]
++)
++
++
++class ArchiveError(db.ValidationError):
++    """归档/撤销失败：消息可直接展示给用户。"""
++
++
++class _Skipped(ArchiveError):
++    """只跳过当前文件，其余文件继续处理。"""
++
++
++# ---------------------------------------------------------------
++# 文件名与哈希工具
++# ---------------------------------------------------------------
++
++def sanitize_filename(name):
++    """清洗成安全的单层文件名：去非法字符、保留名加下划线、截断且保留扩展名。"""
++    base = os.path.basename(str(name or "").replace("\\", "/"))
++    base = _ILLEGAL_RE.sub("_", base).strip().rstrip(" .")
++    stem, ext = os.path.splitext(base)
++    if stem.upper() in _RESERVED_NAMES:
++        stem = "_" + stem
++    stem = stem[:_NAME_MAX]
++    ext = ext[:_EXT_MAX]
++    if not stem and not ext:
++        return "file"
++    return stem + ext
++
++
++def unique_dest(dest_dir, filename):
++    """同名自动重命名：报告.pdf → 报告(1).pdf（同时避开残留的 .part）。"""
++    stem, ext = os.path.splitext(filename)
++    candidate = os.path.join(dest_dir, filename)
++    index = 1
++    while os.path.exists(candidate) or os.path.exists(candidate + ".part"):
++        candidate = os.path.join(dest_dir, "%s(%d)%s" % (stem, index, ext))
++        index += 1
++    return candidate
++
++
++def sha256_file(path, chunk=1024 * 1024):
++    digest = hashlib.sha256()
++    with open(path, "rb") as f:
++        for block in iter(lambda: f.read(chunk), b""):
++            digest.update(block)
++    return digest.hexdigest()
++
++
++def detect_mime(name):
++    """按扩展名猜 MIME；猜不到返回 None（不阻断归档）。"""
++    return mimetypes.guess_type(str(name or ""))[0]
++
++
++def new_batch_id():
++    """一次拖入共用一个 batch_id（时间 + 随机串，避免同一秒内碰撞）。"""
++    return "%s-%s" % (datetime.now().strftime("%Y%m%d-%H%M%S"), uuid.uuid4().hex[:8])
++
++
++# ---------------------------------------------------------------
++# 内部工具
++# ---------------------------------------------------------------
++
++def _mb(value):
++    return int(value) * 1024 * 1024
++
++
++def _file_limit(max_file_bytes):
++    if max_file_bytes is not None:
++        return max(1, int(max_file_bytes))
++    return _mb(settings.archive_max_file_mb())
++
++
++def _batch_limit(max_batch_bytes):
++    if max_batch_bytes is not None:
++        return max(1, int(max_batch_bytes))
++    return _mb(settings.archive_max_batch_mb())
++
++
++def _dest_dir(kind, item_id, when):
++    """返回 (相对目录, 绝对目录)：收藏夹按年月分层，库存按物品分目录。"""
++    if kind == "bookmark_file":
++        rel_dir = "%s/%s" % (BOOKMARKS_SUBDIR, when.strftime("%Y/%m"))
++    else:
++        rel_dir = "%s/%d" % (INVENTORY_SUBDIR, item_id)
++    return rel_dir, os.path.join(db.ATTACHMENTS_DIR, *rel_dir.split("/"))
++
++
++def _remove_quiet(path):
++    try:
++        if path and os.path.exists(path):
++            os.remove(path)
++    except OSError:
++        pass
++
++
++def _existing(kind, sha256):
++    if kind == "bookmark_file":
++        return db.find_bookmark_files_by_sha(sha256)
++    return db.find_inventory_attachments_by_sha(sha256)
++
++
++def _in_archive(rel_path):
++    """撤销只删 attachments/archive/ 下的副本，其它路径一律不碰。"""
++    normalized = attachments.normalize_rel(rel_path)
++    return bool(normalized) and normalized.startswith(ARCHIVE_ROOT + "/")
++
++
++def duplicates_of(paths, kind):
++    """查重：返回 [{path, sha256, existing}]，供 UI 提示「已归档过，是否仍要再存一份」。"""
++    _check_kind(kind)
++    out = []
++    for src in _as_list(paths):
++        try:
++            sha = sha256_file(src)
++        except OSError:
++            continue
++        out.append({"path": src, "sha256": sha, "existing": _existing(kind, sha)})
++    return out
++
++
++def _as_list(paths):
++    if paths is None:
++        return []
++    if isinstance(paths, (str, bytes, os.PathLike)):
++        paths = [paths]
++    out = []
++    for p in paths:
++        text = os.fspath(p) if isinstance(p, os.PathLike) else str(p or "")
++        if text.strip():
++            out.append(text)
++    return out
++
++
++def _check_kind(kind):
++    if kind not in db.ARCHIVE_KINDS:
++        raise ArchiveError("归档类型只能是 bookmark_file 或 inventory_attachment")
++    return kind
++
++
++# ---------------------------------------------------------------
++# 归档
++# ---------------------------------------------------------------
++
++def archive_files(paths, kind, item_id=None, mode=None, batch_id=None,
++                  max_file_bytes=None, max_batch_bytes=None,
++                  allow_duplicates=None):
++    """把一批本地文件归档到收藏夹「文件」或库存附件。
++
++    kind: 'bookmark_file' | 'inventory_attachment'
++    mode: 'copy'（默认，源文件保留）| 'move'（复制校验成功后删源）
++    batch_id: 不传则自动生成；同一次拖入的多个文件共用一个
++    allow_duplicates: 默认 True（照样归档，items 里 duplicate 标记为真）；
++                      传 False 时相同 SHA-256 的文件跳过，
++                      UI 弹「已归档过，是否仍要再存一份」后可用 True 重试
++
++    逐文件处理：单个文件失败不影响其它文件（返回里的 skipped / failed）。
++    """
++    kind = _check_kind(kind)
++    mode = str(mode or settings.archive_mode() or "copy").strip().lower()
++    if mode not in db.ARCHIVE_MODES:
++        raise ArchiveError("归档模式只能是 copy 或 move")
++    if allow_duplicates is None:
++        allow_duplicates = True
++
++    if kind == "inventory_attachment":
++        if item_id in (None, ""):
++            raise ArchiveError("库存附件必须指定物品")
++        try:
++            item_id = int(item_id)
++        except (TypeError, ValueError):
++            raise ArchiveError("库存物品 ID 不合法：%s" % item_id)
++        if not db.get_inventory_item(item_id):
++            raise ArchiveError("库存物品不存在，无法归档")
++
++    max_file = _file_limit(max_file_bytes)
++    max_batch = _batch_limit(max_batch_bytes)
++    batch = str(batch_id or "").strip() or new_batch_id()
++    when = datetime.now()
++    rel_dir, abs_dir = _dest_dir(kind, item_id, when)
++
++    result = {"batch_id": batch, "items": [], "skipped": [], "failed": [], "bytes": 0}
++    for src in _as_list(paths):
++        try:
++            item = _archive_one(src, kind, item_id, mode, batch, rel_dir, abs_dir,
++                                max_file, max_batch, result["bytes"], allow_duplicates)
++        except _Skipped as exc:
++            result["skipped"].append({"path": src, "reason": str(exc)})
++        except Exception as exc:                      # 复制/写库失败：副本已清理
++            result["failed"].append({"path": src, "reason": str(exc) or exc.__class__.__name__})
++        else:
++            result["items"].append(item)
++            result["bytes"] += item["size"]
++    return result
++
++
++def _archive_one(src, kind, item_id, mode, batch, rel_dir, abs_dir,
++                 max_file, max_batch, used_bytes, allow_duplicates):
++    if not os.path.exists(src):
++        raise _Skipped("文件不存在")
++    if os.path.isdir(src):
++        raise _Skipped("文件夹不支持直接归档，请压缩为 zip 后再拖入")
++    if not os.path.isfile(src):
++        raise _Skipped("不是普通文件")
++    ext = os.path.splitext(src)[1].lower()
++    if ext in BLOCKED_EXTS:
++        raise _Skipped("不支持直接归档该类型，请压缩为 zip 后再拖入")
++    try:
++        size = os.path.getsize(src)
++    except OSError as exc:
++        raise _Skipped("无法读取文件：%s" % exc)
++    if size > max_file:
++        raise _Skipped("超过单文件上限 %d MB" % (max_file // (1024 * 1024)))
++    if used_bytes + size > max_batch:
++        raise _Skipped("超过单次上限 %d MB" % (max_batch // (1024 * 1024)))
++
++    original_name = os.path.basename(src)
++    sha = sha256_file(src)
++    duplicate = bool(_existing(kind, sha))
++    if duplicate and not allow_duplicates:
++        raise _Skipped("已归档过同一文件")
++
++    os.makedirs(abs_dir, exist_ok=True)
++    dest_path = unique_dest(abs_dir, sanitize_filename(original_name))
++    part_path = dest_path + ".part"
++    try:
++        shutil.copyfile(src, part_path)
++        if os.path.getsize(part_path) != size:
++            raise ArchiveError("校验失败，未归档")
++        if sha256_file(part_path) != sha:
++            raise ArchiveError("校验失败，未归档")
++        os.replace(part_path, dest_path)
++    except BaseException:
++        _remove_quiet(part_path)
++        _remove_quiet(dest_path)
++        raise
++
++    rel_path = "%s/%s" % (rel_dir, os.path.basename(dest_path))
++    mime = detect_mime(original_name)
++    try:
++        record = db.add_archive_record(
++            kind, rel_path, original_name, size, sha, mime=mime, batch_id=batch,
++            source_path=src, mode=mode, item_id=item_id)
++    except BaseException:
++        _remove_quiet(dest_path)                      # 写库失败不留孤儿副本
++        raise
++
++    if mode == "move":
++        try:
++            os.remove(src)
++        except OSError:
++            pass                                      # 已归档成功，源删不掉不报错
++
++    return {
++        "target_id": record["target_id"],
++        "log_id": record["log_id"],
++        "kind": kind,
++        "rel_path": rel_path,
++        "original_name": original_name,
++        "size": size,
++        "sha256": sha,
++        "mime": mime,
++        "duplicate": duplicate,
++    }
++
++
++# ---------------------------------------------------------------
++# 撤销
++# ---------------------------------------------------------------
++
++def _undo_result(batch_id):
++    return {
++        "batch_id": batch_id,
++        "undone": 0,
++        "already_undone": False,
++        "targets_missing": 0,
++        "files_removed": 0,
++        "files_missing": 0,
++        "files_untouched": 0,
++        "items": [],
++    }
++
++
++def _undo_rows(rows, batch_id, delete_files):
++    result = _undo_result(batch_id)
++    for row in rows:
++        target_removed = False
++        if row["target_id"]:
++            if row["kind"] == "bookmark_file":
++                target_removed = db.delete_bookmark_file(row["target_id"]) is not None
++            else:
++                target_removed = db.delete_inventory_attachment(row["target_id"]) is not None
++        if not target_removed:
++            result["targets_missing"] += 1        # 目标已被删（如库存物品删除级联）
++
++        file_removed = False
++        if delete_files:
++            if _in_archive(row["rel_path"]):
++                file_removed = attachments.delete(row["rel_path"], db.ATTACHMENTS_DIR)
++                if file_removed:
++                    result["files_removed"] += 1
++                else:
++                    result["files_missing"] += 1   # 文件已不在：只移除记录
++            else:
++                result["files_untouched"] += 1     # 非归档目录的路径一律不删
++
++        db.mark_archive_undone(row["id"])
++        result["undone"] += 1
++        result["items"].append({
++            "log_id": row["id"],
++            "kind": row["kind"],
++            "target_id": row["target_id"],
++            "rel_path": row["rel_path"],
++            "original_name": row["original_name"],
++            "target_removed": target_removed,
++            "file_removed": file_removed,
++        })
++    return result
++
++
++def undo_batch(batch_id, delete_files=True):
++    """整批撤销一次拖入：删业务记录 + 归档副本，写 undone_at；源文件不动。"""
++    batch = str(batch_id or "").strip()
++    if not batch:
++        raise ArchiveError("batch_id 不能为空")
++    rows = db.list_archive_batch(batch, include_undone=True)
++    if not rows:
++        raise ArchiveError("记录已不存在")
++    pending = [r for r in rows if not r["undone_at"]]
++    if not pending:
++        result = _undo_result(batch)
++        result["already_undone"] = True
++        return result
++    return _undo_rows(pending, batch, delete_files)
++
++
++def undo_archive(log_id, delete_files=True):
++    """撤销单条归档记录（「归档记录」列表里的撤销）。"""
++    row = db.get_archive_log(log_id)
++    if not row:
++        raise ArchiveError("记录已不存在")
++    if row["undone_at"]:
++        result = _undo_result(row["batch_id"])
++        result["already_undone"] = True
++        return result
++    return _undo_rows([row], row["batch_id"], delete_files)
++
++
++# ---------------------------------------------------------------
++# 记录列表与保留期清理
++# ---------------------------------------------------------------
++
++def list_records(limit=50, offset=0, include_undone=False, kind=None,
++                 batch_id=None):
++    """归档记录（默认只看未撤销的）；target_exists=0 表示目标记录已删除。"""
++    return db.list_archive_log(include_undone=include_undone, kind=kind,
++                               batch_id=batch_id, limit=limit, offset=offset)
++
++
++def purge_expired(days=None, keep=None):
++    """按保留期清理归档日志（默认 settings 的 30 天 / 最近 50 条）。"""
++    if days is None:
++        days = settings.archive_undo_days()
++    if keep is None:
++        keep = settings.archive_undo_limit()
++    return db.purge_archive_log(days=days, keep=keep)
+diff --git a/settings.py b/settings.py
+index bac5d09..5f28720 100644
+--- a/settings.py
++++ b/settings.py
+@@ -22,6 +22,7 @@ settings.py — MoneyBook 设置管理
+   rhythm_basis     节奏条「本月剩余」口径：auto / budget / balance（默认 auto）
+   rhythm_show_formula  是否显示「剩余 ÷ 天数」小字（默认 1）
+   secret_*         M3 密码本一次性查看（需求 v1.3 §12.5 / ADR-013 D-4）
++  archive_*        拖入归档的体积上限、模式与撤销保留期（需求 v1.3 §12.4）
+ """
+ 
+ import json
+@@ -60,6 +61,15 @@ DEFAULTS = {
+     "secret_clip_clear_on_unknown": "0", # 1 = 读不到也盲清（需求 P-2 旧语义）
+     "secret_auto_lock_sec": "300",       # 30–3600
+     "secret_clip_guard": "",             # 仅 {token, expires_at}
++    # —— 拖入归档（需求 v1.3 §12.4）：数据层已读取，设置页 UI 另行排期 ——
++    "archive_enabled": "0",              # 总开关；默认关
++    "archive_ask_before": "1",           # 每次拖入先确认
++    "archive_mode": "copy",              # copy / move
++    "archive_max_file_mb": "200",        # 单文件上限
++    "archive_max_batch_mb": "1024",      # 单次上限
++    "archive_undo_days": "30",           # 撤销记录保留天数
++    "archive_undo_limit": "50",          # 撤销记录条数上限
++    "archive_duplicate_check": "1",      # 相同 SHA-256 提示「已归档过」
+ }
+ 
+ 
+@@ -345,3 +355,85 @@ def secret_auto_lock_sec():
+     except (TypeError, ValueError):
+         return DEFAULT_AUTO_LOCK_SEC
+     return max(SECRET_AUTO_LOCK_MIN, min(SECRET_AUTO_LOCK_MAX, value))
++
++
++# ---------------------------------------------------------------
++# 拖入归档（需求 v1.3 §12.4 / ADR-013 §2.3）
++# 本轮只提供数据层读取，设置页控件另行排期。
++# ---------------------------------------------------------------
++
++ARCHIVE_MODES = ("copy", "move")
++
++
++def archive_enabled() -> bool:
++    return get_bool("archive_enabled", False)
++
++
++def set_archive_enabled(value: bool):
++    set_bool("archive_enabled", value)
++
++
++def archive_ask_before() -> bool:
++    return get_bool("archive_ask_before", True)
++
++
++def set_archive_ask_before(value: bool):
++    set_bool("archive_ask_before", value)
++
++
++def archive_mode() -> str:
++    """归档模式：copy / move；非法值回退 copy（源文件保留更安全）。"""
++    value = get("archive_mode", "copy")
++    return value if value in ARCHIVE_MODES else "copy"
++
++
++def set_archive_mode(value):
++    set_("archive_mode", value if value in ARCHIVE_MODES else "copy")
++
++
++def archive_max_file_mb() -> int:
++    """单文件上限（MB），夹到 1–2000；非法值回退 200。"""
++    value = get_int("archive_max_file_mb", 200)
++    return max(1, min(2000, value))
++
++
++def set_archive_max_file_mb(value):
++    set_int("archive_max_file_mb", max(1, min(2000, int(value))))
++
++
++def archive_max_batch_mb() -> int:
++    """单次上限（MB），夹到 1–4096 且不小于单文件上限；非法值回退 1024。"""
++    value = get_int("archive_max_batch_mb", 1024)
++    return max(archive_max_file_mb(), min(4096, value))
++
++
++def set_archive_max_batch_mb(value):
++    set_int("archive_max_batch_mb", max(1, min(4096, int(value))))
++
++
++def archive_undo_days() -> int:
++    """撤销记录保留天数，夹到 1–3650。"""
++    value = get_int("archive_undo_days", 30)
++    return max(1, min(3650, value))
++
++
++def set_archive_undo_days(value):
++    set_int("archive_undo_days", max(1, min(3650, int(value))))
++
++
++def archive_undo_limit() -> int:
++    """撤销记录条数上限，夹到 1–1000。"""
++    value = get_int("archive_undo_limit", 50)
++    return max(1, min(1000, value))
++
++
++def set_archive_undo_limit(value):
++    set_int("archive_undo_limit", max(1, min(1000, int(value))))
++
++
++def archive_duplicate_check() -> bool:
++    return get_bool("archive_duplicate_check", True)
++
++
++def set_archive_duplicate_check(value: bool):
++    set_bool("archive_duplicate_check", value)
+diff --git a/tests/test_m3_archive.py b/tests/test_m3_archive.py
+new file mode 100644
+index 0000000..b6c1615
+--- /dev/null
++++ b/tests/test_m3_archive.py
+@@ -0,0 +1,574 @@
++"""
++tests/test_m3_archive.py — schema v5 归档相关三张表 + services/archive 验收用例
++（stdlib unittest，无需 GUI）
++
++覆盖：
++  数据层（ADR-013 §2.3.2–§2.3.5）
++    - bookmark_file：写入校验、关键字/标签筛选、改名、删除（可选删文件）、按 SHA 查重
++    - inventory_attachment：物品必须存在、一物多附件、删物品级联删记录但磁盘文件与归档日志保留
++    - archive_log：kind / mode / batch_id 校验、默认只列未撤销、target_exists 标记、
++      单条与整批撤销幂等、按保留期清理（只删日志行）
++  服务层（需求 v1.3 §12.4）
++    - 归档：复制进 attachments/archive/…、SHA-256 与字节数复核、源文件保留、
++      同名自动改名、拒收可执行/快捷方式与文件夹、体积上限、查重、复制与写库失败不留孤儿
++    - 撤销：按 batch_id 整批删除记录与副本、undone_at、只影响本批、文件已丢/目标已删的降级
++"""
++
++import hashlib
++import os
++import shutil
++import sqlite3
++import sys
++import tempfile
++import unittest
++import unittest.mock
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++if ROOT not in sys.path:
++    sys.path.insert(0, ROOT)
++
++import db  # noqa: E402
++from services import archive, attachments  # noqa: E402
++
++SHA_A = "a" * 64
++SHA_B = "b" * 64
++
++
++class Sandbox:
++    """把 db 的三个路径全局量指向临时目录，测试之间互不影响。"""
++
++    def __enter__(self):
++        self.dir = tempfile.mkdtemp(prefix="moneybook-arch-")
++        self.old = (db.DATA_DIR, db.DB_PATH, db.ATTACHMENTS_DIR)
++        db.DATA_DIR = self.dir
++        db.DB_PATH = os.path.join(self.dir, "moneybook.db")
++        db.ATTACHMENTS_DIR = os.path.join(self.dir, "attachments")
++        self.src = os.path.join(self.dir, "src")
++        os.makedirs(self.src, exist_ok=True)
++        return self
++
++    def __exit__(self, *exc):
++        db.DATA_DIR, db.DB_PATH, db.ATTACHMENTS_DIR = self.old
++        shutil.rmtree(self.dir, ignore_errors=True)
++
++    def path(self, *parts):
++        return os.path.join(self.dir, *parts)
++
++    def source(self, name, data=b"payload"):
++        """在临时目录里造一个源文件，返回绝对路径。"""
++        path = os.path.join(self.src, name)
++        os.makedirs(os.path.dirname(path), exist_ok=True)
++        with open(path, "wb") as f:
++            f.write(data)
++        return path
++
++
++def sha256_bytes(data):
++    return hashlib.sha256(data).hexdigest()
++
++
++def archive_files_on_disk():
++    """attachments/archive/ 下的全部文件（不含目录），用于「不留孤儿」断言。"""
++    root = os.path.join(db.ATTACHMENTS_DIR, "archive")
++    out = []
++    for dirpath, _dirnames, filenames in os.walk(root):
++        for name in filenames:
++            out.append(os.path.join(dirpath, name))
++    return sorted(out)
++
++
++class ArchiveDataLayerTests(unittest.TestCase):
++
++    def setUp(self):
++        self.box = Sandbox().__enter__()
++        db.init_db()
++
++    def tearDown(self):
++        self.box.__exit__()
++
++    # ---------- bookmark_file ----------
++
++    def test_add_bookmark_file_roundtrip(self):
++        fid = db.add_bookmark_file("archive/bookmarks/2026/12/a.pdf", "报告.pdf", 12, SHA_A,
++                                   mime="application/pdf", title="课程报告",
++                                   tags="学习, 期末")
++        row = db.get_bookmark_file(fid)
++        self.assertEqual(row["rel_path"], "archive/bookmarks/2026/12/a.pdf")
++        self.assertEqual(row["original_name"], "报告.pdf")
++        self.assertEqual(row["size"], 12)
++        self.assertEqual(row["sha256"], SHA_A)
++        self.assertEqual(row["mime"], "application/pdf")
++        self.assertEqual(row["title"], "课程报告")
++        self.assertEqual(row["tags"], "学习,期末")
++        self.assertRegex(row["created_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$")
++
++    def test_bookmark_file_rejects_bad_values(self):
++        bad_cases = [
++            dict(rel_path="/etc/passwd"),
++            dict(rel_path="../outside.pdf"),
++            dict(rel_path=None),
++            dict(original_name=""),
++            dict(size=-1),
++            dict(size="big"),
++            dict(sha256="not-a-hash"),
++        ]
++        base = dict(rel_path="archive/bookmarks/2026/12/a.pdf", original_name="报告.pdf",
++                    size=12, sha256=SHA_A)
++        for patch in bad_cases:
++            with self.assertRaises(db.ValidationError, msg=str(patch)):
++                db.add_bookmark_file(**dict(base, **patch))
++        self.assertEqual(db.list_bookmark_files(), [])
++
++    def test_list_bookmark_files_filters(self):
++        first = db.add_bookmark_file("archive/bookmarks/2026/12/a.pdf", "课程报告.pdf", 12,
++                                     SHA_A, tags="学习")
++        second = db.add_bookmark_file("archive/bookmarks/2026/12/b.zip", "素材.zip", 20,
++                                      SHA_B, title="素材包", tags="资源")
++        self.assertEqual([r["id"] for r in db.list_bookmark_files()], [second, first])
++        self.assertEqual([r["id"] for r in db.list_bookmark_files(keyword="课程")], [first])
++        self.assertEqual([r["id"] for r in db.list_bookmark_files(keyword="素材包")], [second])
++        self.assertEqual([r["id"] for r in db.list_bookmark_files(tag="学习")], [first])
++        self.assertEqual([r["id"] for r in db.list_bookmark_files(limit=1)], [second])
++
++    def test_update_bookmark_file_fields(self):
++        fid = db.add_bookmark_file("archive/bookmarks/2026/12/a.pdf", "报告.pdf", 12, SHA_A)
++        self.assertTrue(db.update_bookmark_file(fid, title="学期报告", tags=["学习", "期末"]))
++        row = db.get_bookmark_file(fid)
++        self.assertEqual(row["title"], "学期报告")
++        self.assertEqual(row["tags"], "学习,期末")
++        with self.assertRaises(db.ValidationError):
++            db.update_bookmark_file(fid, rel_path="archive/x.pdf")
++        self.assertFalse(db.update_bookmark_file(999, title="无"))
++
++    def test_delete_bookmark_file_keeps_file_by_default(self):
++        src = self.box.source("keep.png")
++        rel = attachments.save(src, root=db.ATTACHMENTS_DIR)
++        fid = db.add_bookmark_file(rel, "keep.png", os.path.getsize(src), SHA_A)
++        self.assertEqual(db.delete_bookmark_file(fid), rel)
++        self.assertIsNone(db.get_bookmark_file(fid))
++        self.assertTrue(attachments.exists(rel, root=db.ATTACHMENTS_DIR))
++
++    def test_delete_bookmark_file_with_file(self):
++        src = self.box.source("drop.png")
++        rel = attachments.save(src, root=db.ATTACHMENTS_DIR)
++        fid = db.add_bookmark_file(rel, "drop.png", os.path.getsize(src), SHA_A)
++        db.delete_bookmark_file(fid, delete_file=True)
++        self.assertFalse(attachments.exists(rel, root=db.ATTACHMENTS_DIR))
++        self.assertIsNone(db.delete_bookmark_file(999))
++
++    def test_find_bookmark_files_by_sha(self):
++        fid = db.add_bookmark_file("archive/bookmarks/2026/12/a.pdf", "报告.pdf", 12, SHA_A)
++        self.assertEqual([r["id"] for r in db.find_bookmark_files_by_sha(SHA_A)], [fid])
++        self.assertEqual(db.find_bookmark_files_by_sha(SHA_B), [])
++        with self.assertRaises(db.ValidationError):
++            db.find_bookmark_files_by_sha("xyz")
++
++    # ---------- inventory_attachment ----------
++
++    def test_inventory_attachment_requires_existing_item(self):
++        with self.assertRaises(db.ValidationError):
++            db.add_inventory_attachment(999, "archive/inventory/999/a.png", "a.png", 3, SHA_A)
++        self.assertEqual(db.list_inventory_attachments(), [])
++
++    def test_inventory_attachment_one_item_many_files(self):
++        db.add_inventory("A4 纸", 3, "包")
++        item_id = db.list_inventory()[0]["id"]
++        first = db.add_inventory_attachment(item_id, "archive/inventory/%d/a.png" % item_id,
++                                            "a.png", 3, SHA_A, mime="image/png")
++        second = db.add_inventory_attachment(item_id, "archive/inventory/%d/b.png" % item_id,
++                                             "b.png", 5, SHA_B, mime="image/png")
++        self.assertEqual(db.count_inventory_attachments(item_id), 2)
++        self.assertEqual([r["id"] for r in db.list_inventory_attachments(item_id)], [second, first])
++        self.assertEqual(db.list_inventory_attachments(), db.list_inventory_attachments())
++        self.assertIsNone(db.get_inventory_attachment(999))
++
++    def test_delete_inventory_cascades_rows_but_keeps_file_and_log(self):
++        """ADR-013 A7：删物品 → 附件行消失、磁盘文件仍在、archive_log 行保留。"""
++        db.add_inventory("墨水", 2, "瓶")
++        item_id = db.list_inventory()[0]["id"]
++        src = self.box.source("label.png")
++        result = archive.archive_files([src], "inventory_attachment", item_id=item_id)
++        self.assertEqual(len(result["items"]), 1)
++        rel = result["items"][0]["rel_path"]
++        self.assertTrue(os.path.isfile(db.attachment_path(rel)))
++
++        db.delete_inventory(item_id)
++
++        self.assertEqual(db.list_inventory_attachments(item_id), [])
++        self.assertTrue(os.path.isfile(db.attachment_path(rel)))
++        logs = db.list_archive_log(include_undone=True)
++        self.assertEqual(len(logs), 1)
++        self.assertEqual(logs[0]["target_exists"], 0)
++
++    # ---------- archive_log ----------
++
++    def test_add_archive_log_validation(self):
++        good = dict(kind="bookmark_file", target_id=1, batch_id="b1",
++                    rel_path="archive/bookmarks/2026/12/a.pdf", original_name="a.pdf",
++                    size=1, sha256=SHA_A)
++        for patch in (dict(kind="secret"), dict(mode="link"), dict(batch_id=""),
++                      dict(sha256="zz"), dict(size=-1), dict(rel_path="/abs/a.pdf")):
++            with self.assertRaises(db.ValidationError, msg=str(patch)):
++                db.add_archive_log(**dict(good, **patch))
++        self.assertEqual(db.list_archive_log(include_undone=True), [])
++
++    def test_list_archive_log_default_excludes_undone(self):
++        first = db.add_archive_record("bookmark_file", "archive/bookmarks/2026/12/a.pdf",
++                                      "a.pdf", 1, SHA_A, batch_id="b1", mode="copy")
++        second = db.add_archive_record("bookmark_file", "archive/bookmarks/2026/12/b.pdf",
++                                       "b.pdf", 2, SHA_B, batch_id="b2")
++        db.mark_archive_undone(first["log_id"])
++
++        rows = db.list_archive_log()
++        self.assertEqual([r["id"] for r in rows], [second["log_id"]])
++        everything = db.list_archive_log(include_undone=True)
++        self.assertEqual(len(everything), 2)
++        self.assertEqual(everything[-1]["undone_at"] is not None, True)
++        self.assertEqual(db.list_archive_log(batch_id="b2")[0]["target_exists"], 1)
++        self.assertEqual(len(db.list_archive_batch("b1")), 0)
++        self.assertEqual(len(db.list_archive_batch("b1", include_undone=True)), 1)
++
++    def test_mark_undone_idempotent(self):
++        record = db.add_archive_record("bookmark_file", "archive/bookmarks/2026/12/a.pdf",
++                                       "a.pdf", 1, SHA_A, batch_id="b1")
++        self.assertTrue(db.mark_archive_undone(record["log_id"]))
++        self.assertFalse(db.mark_archive_undone(record["log_id"]))
++        self.assertFalse(db.mark_archive_undone(999))
++
++    def test_mark_batch_undone_only_that_batch(self):
++        db.add_archive_record("bookmark_file", "archive/bookmarks/2026/12/a.pdf", "a.pdf",
++                              1, SHA_A, batch_id="b1")
++        db.add_archive_record("bookmark_file", "archive/bookmarks/2026/12/b.pdf", "b.pdf",
++                              2, SHA_B, batch_id="b2")
++        self.assertEqual(db.mark_batch_undone("b1"), 1)
++        self.assertEqual(db.mark_batch_undone("b1"), 0)
++        self.assertEqual(len(db.list_archive_log()), 1)
++        self.assertEqual(len(db.list_archive_log(include_undone=True)), 2)
++
++    def test_purge_archive_log_by_age_and_keep(self):
++        for index in range(5):
++            db.add_archive_record("bookmark_file", "archive/bookmarks/2026/12/%d.pdf" % index,
++                                  "%d.pdf" % index, index, SHA_A, batch_id="b%d" % index)
++        conn = sqlite3.connect(db.DB_PATH)
++        try:
++            conn.execute("UPDATE archive_log SET created_at='2026-01-01T00:00:00' "
++                         "WHERE batch_id IN ('b0','b1')")
++            conn.commit()
++        finally:
++            conn.close()
++
++        from datetime import datetime
++        # 30 天前的两条按「天数」清掉；剩下的 3 条再按「最近 keep 条」保留 2 条
++        self.assertEqual(db.purge_archive_log(days=30, keep=2,
++                                              now=datetime(2026, 12, 30, 12, 0, 0)), 3)
++        self.assertEqual(len(db.list_archive_log(include_undone=True, limit=None)), 2)
++        # 两个维度都关闭时不删任何行
++        self.assertEqual(db.purge_archive_log(days=0, keep=0), 0)
++
++
++class ArchiveServiceTests(unittest.TestCase):
++
++    def setUp(self):
++        self.box = Sandbox().__enter__()
++        db.init_db()
++
++    def tearDown(self):
++        self.box.__exit__()
++
++    def test_archive_bookmark_files_copies_verifies_and_logs(self):
++        data = b"pdf-bytes"
++        src = self.box.source("报告.pdf", data)
++        result = archive.archive_files([src], "bookmark_file")
++
++        self.assertEqual(result["skipped"], [])
++        self.assertEqual(result["failed"], [])
++        self.assertEqual(len(result["items"]), 1)
++        item = result["items"][0]
++        self.assertEqual(item["sha256"], sha256_bytes(data))
++        self.assertEqual(item["size"], len(data))
++        self.assertTrue(item["rel_path"].startswith("archive/bookmarks/"))
++        self.assertTrue(item["rel_path"].endswith("/报告.pdf"))
++        self.assertFalse(item["duplicate"])
++
++        stored = db.attachment_path(item["rel_path"])
++        self.assertTrue(stored and os.path.isfile(stored))
++        with open(stored, "rb") as f:
++            self.assertEqual(f.read(), data)
++        self.assertTrue(os.path.isfile(src), "复制模式必须保留源文件")
++
++        record = db.get_bookmark_file(item["target_id"])
++        self.assertEqual(record["sha256"], item["sha256"])
++        self.assertEqual(record["original_name"], "报告.pdf")
++        logs = archive.list_records()
++        self.assertEqual(len(logs), 1)
++        self.assertEqual(logs[0]["batch_id"], result["batch_id"])
++        self.assertEqual(logs[0]["mode"], "copy")
++        self.assertEqual(logs[0]["source_path"], src)
++        self.assertEqual(logs[0]["target_exists"], 1)
++
++    def test_archive_inventory_attachment_destination(self):
++        db.add_inventory("A4 纸", 3, "包")
++        item_id = db.list_inventory()[0]["id"]
++        src = self.box.source("发票.png", b"png")
++        result = archive.archive_files(src, "inventory_attachment", item_id=item_id)
++
++        self.assertEqual(len(result["items"]), 1)
++        rel = result["items"][0]["rel_path"]
++        self.assertEqual(rel, "archive/inventory/%d/发票.png" % item_id)
++        self.assertEqual(result["items"][0]["mime"], "image/png")
++        self.assertEqual(db.count_inventory_attachments(item_id), 1)
++
++    def test_batch_undo_removes_records_and_files_but_not_sources(self):
++        first = self.box.source("a.pdf", b"aaa")
++        second = self.box.source("b.pdf", b"bbbb")
++        result = archive.archive_files([first, second], "bookmark_file")
++        self.assertEqual(len(result["items"]), 2)
++        self.assertEqual(len({i["log_id"] for i in result["items"]}), 2)
++
++        undo = archive.undo_batch(result["batch_id"])
++
++        self.assertEqual(undo["undone"], 2)
++        self.assertEqual(undo["files_removed"], 2)
++        self.assertEqual(undo["targets_missing"], 0)
++        self.assertFalse(undo["already_undone"])
++        self.assertEqual(db.list_bookmark_files(), [])
++        self.assertEqual(archive_files_on_disk(), [])
++        self.assertEqual(archive.list_records(), [])
++        self.assertEqual(len(archive.list_records(include_undone=True)), 2)
++        self.assertTrue(os.path.isfile(first) and os.path.isfile(second))
++
++        again = archive.undo_batch(result["batch_id"])
++        self.assertTrue(again["already_undone"])
++        self.assertEqual(again["undone"], 0)
++
++    def test_batch_ids_isolate_undo(self):
++        first = archive.archive_files([self.box.source("a.pdf", b"a")], "bookmark_file")
++        second = archive.archive_files([self.box.source("b.pdf", b"b")], "bookmark_file")
++        self.assertNotEqual(first["batch_id"], second["batch_id"])
++
++        archive.undo_batch(first["batch_id"])
++
++        self.assertEqual(len(db.list_bookmark_files()), 1)
++        self.assertEqual(len(archive.list_records()), 1)
++        self.assertEqual(archive.list_records()[0]["batch_id"], second["batch_id"])
++
++    def test_same_name_auto_rename(self):
++        first = self.box.source("报告.pdf", b"first")
++        second = self.box.source(os.path.join("sub", "报告.pdf"), b"second")
++        result = archive.archive_files([first, second], "bookmark_file")
++
++        names = sorted(os.path.basename(i["rel_path"]) for i in result["items"])
++        self.assertEqual(names, sorted(["报告.pdf", "报告(1).pdf"]))
++        self.assertEqual(len({i["rel_path"] for i in result["items"]}), 2)
++
++    def test_blocked_folder_and_missing_are_skipped(self):
++        exe = self.box.source("setup.exe", b"MZ")
++        link = self.box.source("快捷方式.lnk", b"lnk")
++        folder = os.path.join(self.box.src, "素材")
++        os.makedirs(folder, exist_ok=True)
++
++        result = archive.archive_files([exe, link, folder, os.path.join(self.box.src, "无.pdf")],
++                                       "bookmark_file")
++
++        self.assertEqual(result["items"], [])
++        self.assertEqual(len(result["skipped"]), 4)
++        reasons = " ".join(s["reason"] for s in result["skipped"])
++        self.assertIn("压缩为 zip", reasons)
++        self.assertIn("文件夹", reasons)
++        self.assertIn("文件不存在", reasons)
++        self.assertEqual(db.list_bookmark_files(), [])
++        self.assertEqual(archive_files_on_disk(), [])
++        self.assertTrue(os.path.isfile(exe), "被拒的文件不能动源")
++
++    def test_file_and_batch_size_limits(self):
++        big = self.box.source("big.pdf", b"12345")
++        small = self.box.source("small.pdf", b"12")
++        result = archive.archive_files([big, small], "bookmark_file", max_file_bytes=1)
++        self.assertEqual(result["items"], [])
++        self.assertEqual(len(result["skipped"]), 2)
++        self.assertTrue(all("上限" in s["reason"] for s in result["skipped"]))
++
++        result = archive.archive_files([small, self.box.source("b.pdf", b"345")],
++                                       "bookmark_file", max_file_bytes=10,
++                                       max_batch_bytes=4)
++        self.assertEqual(len(result["items"]), 1)
++        self.assertEqual(len(result["skipped"]), 1)
++        self.assertIn("单次上限", result["skipped"][0]["reason"])
++
++    def test_duplicate_detection(self):
++        first = archive.archive_files([self.box.source("a.pdf", b"same")], "bookmark_file")
++        self.assertFalse(first["items"][0]["duplicate"])
++
++        duplicates = archive.duplicates_of([self.box.source("copy.pdf", b"same")],
++                                           "bookmark_file")
++        self.assertEqual(len(duplicates[0]["existing"]), 1)
++
++        skipped = archive.archive_files([self.box.source("b.pdf", b"same")],
++                                        "bookmark_file", allow_duplicates=False)
++        self.assertEqual(skipped["items"], [])
++        self.assertIn("已归档过", skipped["skipped"][0]["reason"])
++
++        allowed = archive.archive_files([self.box.source("c.pdf", b"same")],
++                                        "bookmark_file", allow_duplicates=True)
++        self.assertEqual(len(allowed["items"]), 1)
++        self.assertTrue(allowed["items"][0]["duplicate"])
++        self.assertEqual(len(db.list_bookmark_files()), 2)
++
++    def test_copy_failure_leaves_no_trace(self):
++        src = self.box.source("a.pdf", b"data")
++        with unittest.mock.patch.object(archive.shutil, "copyfile",
++                                        side_effect=OSError("磁盘已满")):
++            result = archive.archive_files([src], "bookmark_file")
++
++        self.assertEqual(result["items"], [])
++        self.assertEqual(len(result["failed"]), 1)
++        self.assertIn("磁盘已满", result["failed"][0]["reason"])
++        self.assertEqual(db.list_bookmark_files(), [])
++        self.assertEqual(db.list_archive_log(include_undone=True), [])
++        self.assertEqual(archive_files_on_disk(), [])
++        self.assertTrue(os.path.isfile(src))
++
++    def test_db_failure_removes_copied_file(self):
++        src = self.box.source("a.pdf", b"data")
++        with unittest.mock.patch.object(db, "add_archive_record",
++                                        side_effect=db.ValidationError("写库失败")):
++            result = archive.archive_files([src], "bookmark_file")
++
++        self.assertEqual(result["items"], [])
++        self.assertEqual(len(result["failed"]), 1)
++        self.assertEqual(archive_files_on_disk(), [])
++        self.assertTrue(os.path.isfile(src))
++
++    def test_undo_when_file_already_gone(self):
++        result = archive.archive_files([self.box.source("a.pdf", b"data")], "bookmark_file")
++        item = result["items"][0]
++        os.remove(db.attachment_path(item["rel_path"]))
++
++        undo = archive.undo_batch(result["batch_id"])
++
++        self.assertEqual(undo["undone"], 1)
++        self.assertEqual(undo["files_removed"], 0)
++        self.assertEqual(undo["files_missing"], 1)
++        self.assertEqual(db.list_bookmark_files(), [])
++        self.assertEqual(archive.list_records(), [])
++
++    def test_undo_when_target_record_deleted(self):
++        db.add_inventory("墨水", 2, "瓶")
++        item_id = db.list_inventory()[0]["id"]
++        result = archive.archive_files([self.box.source("a.png", b"png")],
++                                       "inventory_attachment", item_id=item_id)
++        db.delete_inventory(item_id)          # 级联删掉附件行，文件还在
++
++        undo = archive.undo_batch(result["batch_id"])
++
++        self.assertEqual(undo["undone"], 1)
++        self.assertEqual(undo["targets_missing"], 1)
++        self.assertEqual(undo["files_removed"], 1)
++        self.assertEqual(archive_files_on_disk(), [])
++        self.assertEqual(archive.list_records(), [])
++
++    def test_undo_single_record(self):
++        result = archive.archive_files([self.box.source("a.pdf", b"a"),
++                                        self.box.source("b.pdf", b"b")], "bookmark_file")
++        first_log = result["items"][0]["log_id"]
++        second_log = result["items"][1]["log_id"]
++
++        undo = archive.undo_archive(first_log)
++
++        self.assertEqual(undo["undone"], 1)
++        self.assertEqual(len(db.list_bookmark_files()), 1)
++        self.assertEqual([r["id"] for r in archive.list_records()], [second_log])
++        self.assertTrue(archive.undo_archive(first_log)["already_undone"])
++
++    def test_undo_unknown_batch_or_record_raises(self):
++        with self.assertRaises(archive.ArchiveError):
++            archive.undo_batch("no-such-batch")
++        with self.assertRaises(archive.ArchiveError):
++            archive.undo_batch("")
++        with self.assertRaises(archive.ArchiveError):
++            archive.undo_archive(999)
++
++    def test_move_mode_removes_source_after_success(self):
++        moved = self.box.source("move.pdf", b"mv")
++        blocked = self.box.source("jump.lnk", b"lnk")
++
++        result = archive.archive_files([moved, blocked], "bookmark_file", mode="move")
++
++        self.assertEqual(len(result["items"]), 1)
++        self.assertEqual(len(result["skipped"]), 1)
++        self.assertFalse(os.path.exists(moved), "移动模式校验成功后删源")
++        self.assertTrue(os.path.isfile(blocked), "被拒的文件不能删源")
++        self.assertEqual(archive.list_records()[0]["mode"], "move")
++
++    def test_invalid_targets_raise(self):
++        with self.assertRaises(archive.ArchiveError):
++            archive.archive_files([self.box.source("a.pdf")], "secret")
++        with self.assertRaises(archive.ArchiveError):
++            archive.archive_files([self.box.source("a.pdf")], "inventory_attachment")
++        with self.assertRaises(archive.ArchiveError):
++            archive.archive_files([self.box.source("a.pdf")], "inventory_attachment",
++                                  item_id=999)
++        with self.assertRaises(archive.ArchiveError):
++            archive.archive_files([self.box.source("a.pdf")], "inventory_attachment",
++                                  item_id="abc")
++        with self.assertRaises(archive.ArchiveError):
++            archive.archive_files([self.box.source("a.pdf")], "bookmark_file", mode="link")
++
++    def test_empty_batch_still_returns_batch_id(self):
++        result = archive.archive_files([], "bookmark_file")
++        self.assertTrue(result["batch_id"])
++        self.assertEqual(result["items"], [])
++        self.assertEqual(result["bytes"], 0)
++
++    def test_sanitize_filename(self):
++        self.assertEqual(archive.sanitize_filename('a<b>c:d"e|f?g*h.txt'),
++                         "a_b_c_d_e_f_g_h.txt")
++        self.assertEqual(archive.sanitize_filename("CON.txt"), "_CON.txt")
++        self.assertEqual(archive.sanitize_filename("报告.pdf ."), "报告.pdf")
++        self.assertEqual(archive.sanitize_filename("   "), "file")
++        long_name = archive.sanitize_filename("字" * 300 + ".pdf")
++        self.assertTrue(long_name.endswith(".pdf"))
++        self.assertLessEqual(len(long_name), 130, "超长文件名需截断且保留扩展名")
++
++
++class ArchiveSettingsTests(unittest.TestCase):
++    """归档设置键：默认值、非法值回退与范围夹取（设置页 UI 另行排期）。"""
++
++    def setUp(self):
++        self.box = Sandbox().__enter__()
++        db.init_db()
++        import settings
++        self.settings = settings
++
++    def tearDown(self):
++        self.box.__exit__()
++
++    def test_defaults(self):
++        s = self.settings
++        self.assertFalse(s.archive_enabled())
++        self.assertTrue(s.archive_ask_before())
++        self.assertEqual(s.archive_mode(), "copy")
++        self.assertEqual(s.archive_max_file_mb(), 200)
++        self.assertEqual(s.archive_max_batch_mb(), 1024)
++        self.assertEqual(s.archive_undo_days(), 30)
++        self.assertEqual(s.archive_undo_limit(), 50)
++        self.assertTrue(s.archive_duplicate_check())
++
++    def test_invalid_values_fall_back_and_clamp(self):
++        s = self.settings
++        s.set_("archive_mode", "link")
++        self.assertEqual(s.archive_mode(), "copy")
++        s.set_("archive_max_file_mb", "0")
++        self.assertEqual(s.archive_max_file_mb(), 1)
++        s.set_("archive_undo_days", "-5")
++        self.assertEqual(s.archive_undo_days(), 1)
++        s.set_("archive_undo_limit", "99999")
++        self.assertEqual(s.archive_undo_limit(), 1000)
++        # 单次上限不得小于单文件上限
++        s.set_("archive_max_file_mb", "300")
++        s.set_("archive_max_batch_mb", "100")
++        self.assertEqual(s.archive_max_batch_mb(), 300)
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)
+diff --git a/tests/test_m3_todo.py b/tests/test_m3_todo.py
+new file mode 100644
+index 0000000..4dbe6d1
+--- /dev/null
++++ b/tests/test_m3_todo.py
+@@ -0,0 +1,164 @@
++"""
++tests/test_m3_todo.py — schema v5 `todo` 数据层验收用例（stdlib unittest，无需 GUI）
++
++覆盖（ADR-013 §2.3.1）：
++  - 新增待办：默认未完成、done_at 为空、created_at 为秒级 ISO
++  - 内容为空 / 超长、到期日非法：抛 ValidationError 且库中不落脏数据
++  - 列表排序：到期日升序、无到期日排最后、已完成默认不返回
++  - 勾选 / 取消勾选：done_at 写入与清空；重复勾选不改写首次完成时刻
++  - update_todo 字段白名单、删除、todo_stats 计数（小部件「3/5」）
++"""
++
++import os
++import shutil
++import sys
++import tempfile
++import unittest
++from datetime import date
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++if ROOT not in sys.path:
++    sys.path.insert(0, ROOT)
++
++import db  # noqa: E402
++
++
++class Sandbox:
++    """把 db 的三个路径全局量指向临时目录，测试之间互不影响。"""
++
++    def __enter__(self):
++        self.dir = tempfile.mkdtemp(prefix="moneybook-todo-")
++        self.old = (db.DATA_DIR, db.DB_PATH, db.ATTACHMENTS_DIR)
++        db.DATA_DIR = self.dir
++        db.DB_PATH = os.path.join(self.dir, "moneybook.db")
++        db.ATTACHMENTS_DIR = os.path.join(self.dir, "attachments")
++        return self
++
++    def __exit__(self, *exc):
++        db.DATA_DIR, db.DB_PATH, db.ATTACHMENTS_DIR = self.old
++        shutil.rmtree(self.dir, ignore_errors=True)
++
++
++def all_todos():
++    with db.conn() as c:
++        return [dict(r) for r in c.execute("SELECT * FROM todo ORDER BY id")]
++
++
++class TodoDataLayerTests(unittest.TestCase):
++
++    def setUp(self):
++        self.box = Sandbox().__enter__()
++        db.init_db()
++
++    def tearDown(self):
++        self.box.__exit__()
++
++    def test_add_todo_defaults(self):
++        tid = db.add_todo("交网费")
++        self.assertIsInstance(tid, int)
++        row = db.get_todo(tid)
++        self.assertEqual(row["text"], "交网费")
++        self.assertIsNone(row["due_date"])
++        self.assertEqual(row["done"], 0)
++        self.assertIsNone(row["done_at"])
++        self.assertRegex(row["created_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$")
++
++    def test_due_date_accepts_date_object_and_separators(self):
++        first = db.add_todo("交网费", date(2026, 12, 31))
++        second = db.add_todo("买洗衣液", "2027/1/5")
++        self.assertEqual(db.get_todo(first)["due_date"], "2026-12-31")
++        self.assertEqual(db.get_todo(second)["due_date"], "2027-01-05")
++
++    def test_text_is_trimmed(self):
++        tid = db.add_todo("  还《线代》  ")
++        self.assertEqual(db.get_todo(tid)["text"], "还《线代》")
++
++    def test_rejects_empty_and_too_long_text(self):
++        for bad in (None, "", "   ", "\n\t"):
++            with self.assertRaises(db.ValidationError):
++                db.add_todo(bad)
++        with self.assertRaises(db.ValidationError):
++            db.add_todo("字" * (db.TODO_TEXT_MAX + 1))
++        self.assertEqual(all_todos(), [])
++
++    def test_rejects_invalid_due_date(self):
++        for bad in ("2026-13-01", "2026-02-30", "明天"):
++            with self.assertRaises(db.ValidationError):
++                db.add_todo("交网费", bad)
++        self.assertEqual(all_todos(), [])
++
++    def test_list_orders_by_due_date_with_null_last(self):
++        later = db.add_todo("交网费", "2027-01-10")
++        sooner = db.add_todo("还书", "2026-12-31")
++        no_due = db.add_todo("买洗衣液")
++        self.assertEqual([r["id"] for r in db.list_todos()], [sooner, later, no_due])
++
++    def test_list_excludes_done_by_default(self):
++        open_id = db.add_todo("交网费")
++        done_id = db.add_todo("买洗衣液")
++        db.set_todo_done(done_id, True)
++        self.assertEqual([r["id"] for r in db.list_todos()], [open_id])
++        rows = db.list_todos(include_done=True)
++        self.assertEqual([r["id"] for r in rows], [open_id, done_id])
++        self.assertEqual(rows[-1]["done"], 1)
++
++    def test_list_limit_for_widget(self):
++        for text in ("一", "二", "三", "四"):
++            db.add_todo(text)
++        rows = db.list_todos(limit=3)
++        self.assertEqual(len(rows), 3)
++        self.assertEqual([r["text"] for r in rows], ["一", "二", "三"])
++
++    def test_set_done_writes_and_clears_done_at(self):
++        tid = db.add_todo("交网费")
++        self.assertTrue(db.set_todo_done(tid, True))
++        row = db.get_todo(tid)
++        self.assertEqual(row["done"], 1)
++        self.assertIsNotNone(row["done_at"])
++
++        self.assertTrue(db.set_todo_done(tid, False))
++        row = db.get_todo(tid)
++        self.assertEqual(row["done"], 0)
++        self.assertIsNone(row["done_at"])
++
++    def test_repeated_done_keeps_first_done_at(self):
++        tid = db.add_todo("交网费")
++        db.set_todo_done(tid, True)
++        first = db.get_todo(tid)["done_at"]
++        db.set_todo_done(tid, True)
++        self.assertEqual(db.get_todo(tid)["done_at"], first)
++
++    def test_set_done_missing_id_returns_false(self):
++        self.assertFalse(db.set_todo_done(999, True))
++        self.assertFalse(db.update_todo(999, text="不存在"))
++
++    def test_update_fields_and_whitelist(self):
++        tid = db.add_todo("交网费", "2026-12-31")
++        self.assertTrue(db.update_todo(tid, text="交电费", due_date="2027-01-01"))
++        row = db.get_todo(tid)
++        self.assertEqual(row["text"], "交电费")
++        self.assertEqual(row["due_date"], "2027-01-01")
++
++        with self.assertRaises(db.ValidationError):
++            db.update_todo(tid, priority=1)
++
++    def test_update_can_clear_due_date(self):
++        tid = db.add_todo("交网费", "2026-12-31")
++        self.assertTrue(db.update_todo(tid, due_date=None))
++        self.assertIsNone(db.get_todo(tid)["due_date"])
++
++    def test_delete_todo(self):
++        tid = db.add_todo("交网费")
++        self.assertTrue(db.delete_todo(tid))
++        self.assertIsNone(db.get_todo(tid))
++        self.assertFalse(db.delete_todo(tid))
++
++    def test_todo_stats_counts(self):
++        first = db.add_todo("交网费")
++        db.add_todo("买洗衣液")
++        db.set_todo_done(first, True)
++        self.assertEqual(db.todo_stats(), {"open": 1, "done": 1, "total": 2})
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)
+-- 
+2.47.3
+

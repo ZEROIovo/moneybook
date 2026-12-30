@@ -1,0 +1,880 @@
+From c3cef9842be9772bc9f10e959eb92b9a6ec889fa Mon Sep 17 00:00:00 2001
+From: traeagent <traeagent@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:56:38 +0800
+Subject: [PATCH 5/6] =?UTF-8?q?feat(m3):=20v5=20=E9=A1=B5=E9=9D=A2?=
+ =?UTF-8?q?=E6=8E=A5=E7=BA=BF=E2=80=94=E2=80=94=E6=94=B6=E8=97=8F=E5=A4=B9?=
+ =?UTF-8?q?=E6=96=87=E4=BB=B6=E3=80=81=E5=BA=93=E5=AD=98=E9=99=84=E4=BB=B6?=
+ =?UTF-8?q?=E3=80=81=E4=BB=AA=E8=A1=A8=E7=9B=98=E5=BE=85=E5=8A=9E=E5=B0=8F?=
+ =?UTF-8?q?=E7=BB=84=E4=BB=B6?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- pages/bookmarks.py：新增「收藏夹文件」面板（bookmark_file 列表、打开、移除记录、
+  添加文件走 services/archive 并带撤销 toast）；补 on_show 刷新入口
+- pages/inventory.py：物品行加附件按钮（tooltip 显示数量），附件弹窗支持添加/打开/
+  移除；补 on_show
+- pages/dashboard.py：新增待办小组件（todo：最近 5 条、回车新增、勾选完成、删除、
+  计数标题），不进导航——底栏 6 个 Tab 已占满，900px 最小宽再加会挤
+- ui/components.py：新增 open_path()（Windows 默认程序打开，其它平台 file:// 兜底）
+- tests/test_m3_v5_pages.py（新增 14 例）
+
+删除文件记录默认只删记录、保留磁盘副本（与 db 默认一致）；归档记录视图见上一提交
+的设置页入口。布局观感需 Windows 真机确认。
+---
+ pages/bookmarks.py        | 146 ++++++++++++++++++-
+ pages/dashboard.py        |  63 ++++++++
+ pages/inventory.py        | 161 ++++++++++++++++++++-
+ tests/test_m3_v5_pages.py | 296 ++++++++++++++++++++++++++++++++++++++
+ ui/components.py          |  20 +++
+ 5 files changed, 678 insertions(+), 8 deletions(-)
+ create mode 100644 tests/test_m3_v5_pages.py
+
+diff --git a/pages/bookmarks.py b/pages/bookmarks.py
+index 6384f27..e2299aa 100644
+--- a/pages/bookmarks.py
++++ b/pages/bookmarks.py
+@@ -1,18 +1,43 @@
+ """
+ pages/bookmarks.py — 收藏夹模块
+ 
+-  - 新增 / 删除 / 搜索书签
+-  - 字段：标题、URL、描述、标签
+-  - 点击可在外部浏览器打开（用 webbrowser）
++  - 书签：新增 / 删除 / 搜索，点击用系统浏览器打开（原有行为不变）
++  - 文件：v5 `bookmark_file` 表的列表（小窗拖入归档或本页「添加文件」进来的文件），
++    显示原名/标题、大小、时间，可打开、从收藏夹移除；归档后的 toast 带「撤销」
++  - on_show：切回本页时刷新书签与文件两块（小窗归档后主程序会调用）
++
++约定：build(page) 契约不变；删除文件记录默认不删磁盘副本（与 db 默认一致，安全侧）。
+ """
+ 
++from __future__ import annotations
++
++import asyncio
+ import webbrowser
+ 
+ import flet as ft
++
+ import db
++from services import archive
++from ui import archive_view, components
++from ui import skin as skin_mod
++
++_PAGE_CTX = {}
++
++
++def on_show(page):
++    ctx = _PAGE_CTX.get(page)
++    if ctx:
++        ctx["refresh"]()
+ 
+ 
+ def build(page: ft.Page):
++    skin = skin_mod.current()
++    try:
++        page._mb_skin = skin
++    except Exception:
++        pass
++
++    # ---------- 书签 ----------
+     title_f = ft.TextField(label="标题", width=180)
+     url_f = ft.TextField(label="网址 URL", expand=True)
+     desc_f = ft.TextField(label="描述", expand=True)
+@@ -42,6 +67,7 @@ def build(page: ft.Page):
+                     ),
+                 )
+             )
++        refresh_files(update=False)
+         page.update()
+ 
+     def _open(u):
+@@ -64,9 +90,116 @@ def build(page: ft.Page):
+         desc_f.value = ""
+         refresh()
+ 
++    # ---------- 文件（v5 bookmark_file）----------
++    files_search = ft.TextField(label="搜索文件", width=220)
++    files_col = ft.Column(spacing=6)
++    files_picker = ft.FilePicker(on_result=lambda e: _files_picked(e))
++    page.overlay.append(files_picker)
++
++    def _file_row(row):
++        path = db.attachment_path(row["rel_path"])
++        meta = " · ".join(x for x in (archive_view.size_text(row["size"]),
++                                      archive_view.when_text(row["created_at"])) if x)
++        return ft.Container(
++            padding=ft.padding.symmetric(horizontal=10, vertical=8),
++            border_radius=skin.radius_row, bgcolor=skin.input_bg,
++            content=ft.Row([
++                ft.Icon(ft.icons.INSERT_DRIVE_FILE_OUTLINED, size=18,
++                        color=skin.text3),
++                ft.Column([
++                    ft.Text(row["title"] or row["original_name"], size=13,
++                            color=skin.text, max_lines=1,
++                            overflow=ft.TextOverflow.ELLIPSIS),
++                    ft.Text(meta, size=11, color=skin.text3),
++                ], spacing=1, expand=True, tight=True),
++                ft.IconButton(ft.icons.OPEN_IN_NEW, icon_size=18,
++                              icon_color=skin.text2,
++                              tooltip="打开文件" if path else "文件已丢失",
++                              disabled=not path,
++                              on_click=lambda e, p=path: components.open_path(p)),
++                ft.IconButton(ft.icons.DELETE_OUTLINE, icon_size=18,
++                              icon_color=skin.text2,
++                              tooltip="从收藏夹移除（磁盘文件保留）",
++                              on_click=lambda e, i=row["id"]: _del_file(i)),
++            ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER))
++
++    def refresh_files(update=True):
++        try:
++            rows = db.list_bookmark_files(keyword=files_search.value or None)
++        except Exception:
++            rows = []
++        files_col.controls.clear()
++        if not rows:
++            files_col.controls.append(ft.Text(
++                "收藏夹里还没有文件。把文件拖到悬浮小窗，或点右侧「添加文件」。",
++                size=12, color=skin.text3))
++        for row in rows:
++            files_col.controls.append(_file_row(row))
++        if update:
++            page.update()
++
++    def _del_file(file_id):
++        db.delete_bookmark_file(file_id)
++        refresh_files()
++
++    def _undo(batch_id):
++        outcome = archive_view.undo_now(batch_id=batch_id)
++        if outcome.get("ok"):
++            components.toast(page, outcome.get("message") or "已撤销")
++            refresh_files()
++        else:
++            components.toast(page, outcome.get("error") or "撤销失败", kind="error")
++
++    def add_files(e=None):
++        files_picker.pick_files(dialog_title="选择要收藏的文件", allow_multiple=True)
++
++    def _files_picked(e):
++        files = getattr(e, "files", None) or []
++        paths = [f.path for f in files if getattr(f, "path", None)]
++        if not paths:
++            return
++
++        async def run():
++            try:
++                result = await asyncio.to_thread(
++                    archive.archive_files, paths, "bookmark_file")
++            except Exception as exc:
++                components.toast(page, "收藏失败：%s" % exc, kind="error")
++                return
++            archived = len(result["items"])
++            if not archived:
++                detail = (result["skipped"] or result["failed"] or [{}])[0]
++                components.toast(page, detail.get("reason") or "没收藏成功",
++                                 kind="error")
++                return
++            refresh_files()
++            duplicates = sum(1 for i in result["items"] if i.get("duplicate"))
++            text = "已收藏 %d 个文件" % archived
++            if duplicates:
++                text += "（%d 个与已有文件重复）" % duplicates
++            components.toast(page, text, action_label="撤销",
++                             on_action=lambda: _undo(result["batch_id"]))
++
++        page.run_task(run)
++
++    files_panel = components.entry_panel(skin, "收藏夹文件", ft.Column([
++        ft.Row([
++            files_search,
++            ft.ElevatedButton("搜索", style=ft.ButtonStyle(color=skin.text2),
++                              on_click=lambda e: refresh_files()),
++            ft.Container(expand=True),
++            ft.ElevatedButton("添加文件", icon=ft.icons.ADD,
++                              bgcolor=skin.accent, color=skin.on_accent,
++                              on_click=add_files),
++        ], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER),
++        ft.Text("删文件只移除记录，磁盘副本仍留在数据目录；撤销入口见「设置 → 归档记录」。",
++                size=11, color=skin.text3),
++        files_col,
++    ], spacing=10))
++
+     refresh()
+ 
+-    return ft.Column(
++    root = ft.Column(
+         [
+             ft.Text("收藏夹", size=24, weight=ft.FontWeight.BOLD),
+             ft.Row([search_f, ft.ElevatedButton("搜索", on_click=lambda e: refresh())]),
+@@ -75,8 +208,11 @@ def build(page: ft.Page):
+             ft.Row([desc_f, ft.ElevatedButton("添加书签", on_click=add)]),
+             ft.Divider(),
+             list_col,
++            files_panel,
+         ],
+         spacing=10,
+         scroll=ft.ScrollMode.AUTO,
+         expand=True,
+-    )
+\ No newline at end of file
++    )
++    _PAGE_CTX[page] = {"refresh": refresh}
++    return root
+diff --git a/pages/dashboard.py b/pages/dashboard.py
+index 17ceb4f..e694b8e 100644
+--- a/pages/dashboard.py
++++ b/pages/dashboard.py
+@@ -6,9 +6,11 @@ pages/dashboard.py — 仪表盘（《M2-UI设计.md》v0.4 第 14 节）
+   → 本月生活费余额（56px）
+   → 生活费节奏条「今天还能花多少」（需求 v1.3 §12.3）
+   → 预算 / 库存 两行指标（无卡片）
++  → 待办小组件（v5 `todo`：最近 5 条未完成，可勾选完成 / 删除 / 回车新增）
+   → 本月支出构成（默认饼图，可切横向条形）
+ 
+ P-10 A：M2 四个区块都不做跨页跳转；图表只读，点击扇区不换页。
++待办不进导航：6 个 Tab 已占满底栏，最小窗口宽（900）再加第 7 个会挤。
+ """
+ 
+ from __future__ import annotations
+@@ -74,10 +76,69 @@ def build(page: ft.Page):
+     rhythm_host = ft.Container()
+     budget_host = ft.Container()
+     inventory_host = ft.Container()
++    todo_host = ft.Container()
+ 
+     def open_budget():
+         open_budget_dialog(page, month, skin, on_saved=lambda: refresh())
+ 
++    # ---------- 待办小组件（v5 `todo`，不做独立页面）----------
++    todo_input = components.input_field(
++        skin, expand=True, hint_text="加一条待办，回车保存", text_size=13,
++        on_submit=lambda e: add_todo())
++
++    def _toggle_todo(todo_id, checkbox):
++        db.set_todo_done(todo_id, bool(checkbox.value))
++        refresh_todos()
++
++    def _delete_todo(todo_id):
++        db.delete_todo(todo_id)
++        refresh_todos()
++
++    def add_todo():
++        text = (todo_input.value or "").strip()
++        if not text:
++            return
++        db.add_todo(text)
++        todo_input.value = ""
++        refresh_todos()
++
++    def _todo_row(todo):
++        due = todo.get("due_date") or ""
++        overdue = bool(due) and due < date.today().isoformat()
++        box = ft.Checkbox(value=False)
++        box.on_change = lambda e, i=todo["id"], b=box: _toggle_todo(i, b)
++        controls = [
++            box,
++            ft.Text(todo["text"], size=13, color=skin.text, expand=True,
++                    max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
++        ]
++        if due:
++            controls.append(ft.Text(due, size=11,
++                                    color=skin.danger if overdue else skin.text3))
++        controls.append(ft.IconButton(
++            ft.icons.CLOSE, icon_size=16, icon_color=skin.text3, tooltip="删除待办",
++            on_click=lambda e, i=todo["id"]: _delete_todo(i)))
++        return ft.Row(controls, spacing=6,
++                      vertical_alignment=ft.CrossAxisAlignment.CENTER)
++
++    def refresh_todos():
++        todos = db.list_todos(limit=5)
++        stats = db.todo_stats()
++        rows = [_todo_row(t) for t in todos]
++        if not rows:
++            rows = [ft.Text("暂无待办。想到什么就先记下来。", size=12, color=skin.text3)]
++        title = "待办"
++        if stats["total"]:
++            title += " %d/%d" % (stats["done"], stats["total"])
++        todo_host.content = components.entry_panel(skin, title, ft.Column([
++            ft.Row([
++                todo_input,
++                ft.IconButton(ft.icons.ADD, icon_size=18, icon_color=skin.accent,
++                              tooltip="添加待办", on_click=lambda e: add_todo()),
++            ], spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER),
++            ft.Column(rows, spacing=2),
++        ], spacing=8))
++
+     def refresh():
+         summary = db.month_summary(month)
+         balance = summary["balance"]
+@@ -118,6 +179,7 @@ def build(page: ft.Page):
+             ft.Text(i18n.t("chart.readonly_hint", "完整视图与筛选在「记账」页"),
+                     size=11, color=skin.text3),
+         ], spacing=8)
++        refresh_todos()
+         page.update()
+ 
+     chart_host = ft.Container()
+@@ -130,6 +192,7 @@ def build(page: ft.Page):
+              ft.Container(budget_host, col={"sm": 12, "md": 6}),
+              ft.Container(inventory_host, col={"sm": 12, "md": 6}),
+          ], spacing=24, run_spacing=16),
++         todo_host,
+          chart_host],
+         spacing=32, scroll=ft.ScrollMode.AUTO, expand=True)
+ 
+diff --git a/pages/inventory.py b/pages/inventory.py
+index 808571c..1937d5a 100644
+--- a/pages/inventory.py
++++ b/pages/inventory.py
+@@ -4,15 +4,37 @@ pages/inventory.py — 库存模块（三合一）
+   - 囤货：数量、单位、低库存阈值 → 快没了的提醒
+   - 物品清单：名称、位置、备注 → "我有什么东西"
+   - 借还记录：借给谁、借出日期、是否已还
++  - 附件（v5 `inventory_attachment`）：每个物品一行附件按钮，弹窗里可添加 / 打开 /
++    移除；添加走 services/archive，归档后的 toast 带「撤销」
+ """
+ 
+-from datetime import date
++from __future__ import annotations
++
++import asyncio
+ 
+ import flet as ft
++
+ import db
++from services import archive
++from ui import archive_view, components
++from ui import skin as skin_mod
++
++_PAGE_CTX = {}
++
++
++def on_show(page):
++    ctx = _PAGE_CTX.get(page)
++    if ctx:
++        ctx["refresh"]()
+ 
+ 
+ def build(page: ft.Page):
++    skin = skin_mod.current()
++    try:
++        page._mb_skin = skin
++    except Exception:
++        pass
++
+     # ---------- 字段 ----------
+     name_f = ft.TextField(label="名称", width=150)
+     qty_f = ft.TextField(label="数量", width=90, keyboard_type=ft.KeyboardType.NUMBER, value="0")
+@@ -24,12 +46,20 @@ def build(page: ft.Page):
+     list_col = ft.Column(spacing=6)
+     warn_text = ft.Text("", size=13, color=ft.colors.ORANGE)
+ 
++    picker = ft.FilePicker(on_result=lambda e: _files_picked(e))
++    page.overlay.append(picker)
++    pending = {"item_id": None, "refresh": None}
++
+     def refresh():
+         low = db.low_stock_items()
+         warn_text.value = f"⚠ 低库存提醒：{len(low)} 项" if low else ""
+         list_col.controls.clear()
+         for it in db.list_inventory():
+             is_low = it["quantity"] <= (it["low_stock"] or 0)
++            try:
++                attachments = db.count_inventory_attachments(it["id"])
++            except Exception:
++                attachments = 0
+             list_col.controls.append(
+                 ft.Container(
+                     padding=10, border_radius=8, bgcolor=ft.colors.SURFACE_VARIANT,
+@@ -48,6 +78,12 @@ def build(page: ft.Page):
+                             ft.IconButton(ft.icons.REMOVE, icon_size=18,
+                                           tooltip="-1",
+                                           on_click=lambda e, i=it["id"]: _delta(i, -1)),
++                            ft.IconButton(
++                                ft.icons.ATTACH_FILE, icon_size=18,
++                                tooltip="附件（%d）" % attachments,
++                                icon_color=(skin.accent if attachments
++                                            else ft.colors.ON_SURFACE_VARIANT),
++                                on_click=lambda e, item=dict(it): open_attachments(item)),
+                             ft.IconButton(ft.icons.DELETE_OUTLINE, icon_size=18,
+                                           on_click=lambda e, i=it["id"]: _del(i)),
+                         ]
+@@ -78,19 +114,138 @@ def build(page: ft.Page):
+         note_f.value = ""
+         refresh()
+ 
++    # ---------- 附件（v5 inventory_attachment）----------
++    def _attachment_row(row, on_remove):
++        path = db.attachment_path(row["rel_path"])
++        meta = " · ".join(x for x in (archive_view.size_text(row["size"]),
++                                      archive_view.when_text(row["created_at"])) if x)
++        return ft.Container(
++            padding=ft.padding.symmetric(horizontal=10, vertical=8),
++            border_radius=skin.radius_row, bgcolor=skin.input_bg,
++            content=ft.Row([
++                ft.Icon(ft.icons.DESCRIPTION_OUTLINED, size=18, color=skin.text3),
++                ft.Column([
++                    ft.Text(row["original_name"], size=13, color=skin.text,
++                            max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
++                    ft.Text(meta, size=11, color=skin.text3),
++                ], spacing=1, expand=True, tight=True),
++                ft.IconButton(ft.icons.OPEN_IN_NEW, icon_size=18,
++                              icon_color=skin.text2,
++                              tooltip="打开附件" if path else "文件已丢失",
++                              disabled=not path,
++                              on_click=lambda e, p=path: components.open_path(p)),
++                ft.IconButton(ft.icons.DELETE_OUTLINE, icon_size=18,
++                              icon_color=skin.text2,
++                              tooltip="移除附件记录（磁盘文件保留）",
++                              on_click=lambda e, i=row["id"]: on_remove(i)),
++            ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER))
++
++    def open_attachments(item):
++        item_id = item["id"]
++        list_col = ft.Column(spacing=6)
++
++        def remove_attachment(attachment_id):
++            db.delete_inventory_attachment(attachment_id)
++            refresh_list()
++
++        def refresh_list(update=True):
++            rows = db.list_inventory_attachments(item_id)
++            list_col.controls.clear()
++            if not rows:
++                list_col.controls.append(ft.Text("这个物品还没有附件。", size=12,
++                                                 color=skin.text3))
++            for row in rows:
++                list_col.controls.append(_attachment_row(row, remove_attachment))
++            if update:
++                page.update()
++
++        def add_file(e=None):
++            pending["item_id"] = item_id
++            pending["refresh"] = refresh_list
++            picker.pick_files(dialog_title="给「%s」添加附件" % item["name"],
++                              allow_multiple=True)
++
++        def close(e=None):
++            dlg.open = False
++            page.update()
++
++        dlg = ft.AlertDialog(
++            modal=True, bgcolor=skin.dialog,
++            shape=ft.RoundedRectangleBorder(radius=20),
++            title=ft.Text("附件 · %s" % item["name"], size=16,
++                          weight=ft.FontWeight.W_600, color=skin.text),
++            content=ft.Container(
++                width=520, height=320,
++                content=ft.Column([list_col], spacing=8,
++                                  scroll=ft.ScrollMode.AUTO, expand=True)),
++            actions=[
++                ft.TextButton("添加附件", icon=ft.icons.ADD,
++                              style=ft.ButtonStyle(color=skin.accent),
++                              on_click=add_file),
++                ft.TextButton("关闭", on_click=close),
++            ],
++        )
++        refresh_list(update=False)
++        page.open(dlg)
++        return dlg
++
++    def _undo(batch_id):
++        outcome = archive_view.undo_now(batch_id=batch_id)
++        if outcome.get("ok"):
++            components.toast(page, outcome.get("message") or "已撤销")
++        else:
++            components.toast(page, outcome.get("error") or "撤销失败", kind="error")
++        refresh()
++        if pending["refresh"]:
++            pending["refresh"]()
++
++    def _files_picked(e):
++        files = getattr(e, "files", None) or []
++        paths = [f.path for f in files if getattr(f, "path", None)]
++        item_id = pending["item_id"]
++        if not paths or item_id is None:
++            return
++
++        async def run():
++            try:
++                result = await asyncio.to_thread(
++                    archive.archive_files, paths, "inventory_attachment",
++                    item_id=item_id)
++            except Exception as exc:
++                components.toast(page, "附件没存上：%s" % exc, kind="error")
++                return
++            archived = len(result["items"])
++            if not archived:
++                detail = (result["skipped"] or result["failed"] or [{}])[0]
++                components.toast(page, detail.get("reason") or "没存上附件",
++                                 kind="error")
++                return
++            refresh()
++            if pending["refresh"]:
++                pending["refresh"]()
++            components.toast(page, "已归档 %d 个附件" % archived, action_label="撤销",
++                             on_action=lambda: _undo(result["batch_id"]))
++
++        page.run_task(run)
++
+     refresh()
+ 
+-    return ft.Column(
++    root = ft.Column(
+         [
+             ft.Text("库存", size=24, weight=ft.FontWeight.BOLD),
+             warn_text,
+             ft.Divider(),
+             ft.Row([name_f, qty_f, unit_f, loc_f, low_f]),
+             ft.Row([note_f, ft.ElevatedButton("添加物品", on_click=add)]),
++            ft.Text("物品行末尾的回形针按钮管理附件（说明书、保修卡等），"
++                    "删物品会连带删附件记录，磁盘文件保留。",
++                    size=11, color=skin.text3),
+             ft.Divider(),
+             list_col,
+         ],
+         spacing=10,
+         scroll=ft.ScrollMode.AUTO,
+         expand=True,
+-    )
+\ No newline at end of file
++    )
++    _PAGE_CTX[page] = {"refresh": refresh}
++    return root
+diff --git a/tests/test_m3_v5_pages.py b/tests/test_m3_v5_pages.py
+new file mode 100644
+index 0000000..5f559f5
+--- /dev/null
++++ b/tests/test_m3_v5_pages.py
+@@ -0,0 +1,296 @@
++"""
++tests/test_m3_v5_pages.py — v5 三张表的界面接线验收用例（stdlib unittest，无真实窗口）
++
++覆盖：
++  - 收藏夹页「文件」区：bookmark_file 列表文案、移除记录（磁盘副本保留）、
++    空态文案、on_show 刷新入口
++  - 库存页附件：附件数量写进行内 tooltip、附件弹窗列出/移除记录、on_show 刷新
++  - 仪表盘待办小组件：列表、回车新增、勾选完成、删除、计数标题
++  - 归档记录视图已在 test_m3_archive_ui.py 覆盖，这里只验证设置页入口存在
++
++图形观感（布局、滚动、按钮位置）仍需 Windows 真机确认。
++"""
++
++import os
++import shutil
++import sys
++import tempfile
++import unittest
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++if ROOT not in sys.path:
++    sys.path.insert(0, ROOT)
++
++import flet as ft  # noqa: E402
++
++import db  # noqa: E402
++from pages import bookmarks, dashboard, inventory  # noqa: E402
++from pages import settings as settings_page  # noqa: E402
++from services import archive  # noqa: E402
++from ui import archive_view, components  # noqa: E402
++
++
++class FakePage:
++    """页面构建用到的 Page 能力：update / overlay / open / run_task / 尺寸。"""
++
++    def __init__(self):
++        self.overlay = []
++        self.snack_bar = None
++        self.opened = []
++        self.tasks = []
++        self.width = 1080
++        self.height = 720
++        self.theme_mode = ft.ThemeMode.DARK
++        self.platform_brightness = ft.Brightness.DARK
++
++    def update(self):
++        pass
++
++    def open(self, control):
++        self.opened.append(control)
++
++    def run_task(self, handler):
++        self.tasks.append(handler)
++
++
++class Sandbox:
++    def __enter__(self):
++        self.dir = tempfile.mkdtemp(prefix="moneybook-v5-pages-")
++        self.old = (db.DATA_DIR, db.DB_PATH, db.ATTACHMENTS_DIR)
++        db.DATA_DIR = self.dir
++        db.DB_PATH = os.path.join(self.dir, "moneybook.db")
++        db.ATTACHMENTS_DIR = os.path.join(self.dir, "attachments")
++        self.src = os.path.join(self.dir, "src")
++        os.makedirs(self.src, exist_ok=True)
++        self.old_pos = db.list_archive_log
++        return self
++
++    def __exit__(self, *exc):
++        db.DATA_DIR, db.DB_PATH, db.ATTACHMENTS_DIR = self.old
++        shutil.rmtree(self.dir, ignore_errors=True)
++
++    def source(self, name, data=None):
++        path = os.path.join(self.src, name)
++        with open(path, "wb") as f:
++            f.write(data if data is not None else name.encode("utf-8"))
++        return path
++
++    def abs_of(self, rel_path):
++        return os.path.join(db.ATTACHMENTS_DIR, *str(rel_path).split("/"))
++
++
++def walk(control):
++    yield control
++    for attr in ("controls", "content", "actions", "title", "leading", "trailing"):
++        value = getattr(control, attr, None)
++        if isinstance(value, list):
++            for item in value:
++                yield from walk(item)
++        elif isinstance(value, ft.Control):
++            yield from walk(value)
++
++
++def find(control, cls):
++    return [c for c in walk(control) if isinstance(c, cls)]
++
++
++def texts(control):
++    return [c.value for c in find(control, ft.Text)]
++
++
++def has_text(control, needle):
++    return any(needle in (t or "") for t in texts(control))
++
++
++def labelled_button(control, label):
++    for button in find(control, ft.ElevatedButton):
++        if button.text == label:
++            return button
++    return None
++
++
++class BookmarksFilesTests(unittest.TestCase):
++
++    def setUp(self):
++        self.box = Sandbox().__enter__()
++        db.init_db()
++        self.page = FakePage()
++        self.root = bookmarks.build(self.page)
++        self.addCleanup(archive_view._OPEN_VIEWS.clear)
++
++    def tearDown(self):
++        self.box.__exit__()
++
++    def test_empty_state_and_skin(self):
++        self.assertTrue(has_text(self.root, "收藏夹文件"))
++        self.assertTrue(has_text(self.root, "收藏夹里还没有文件"))
++        self.assertTrue(getattr(self.page, "_mb_skin", None) is not None)
++
++    def test_lists_bookmark_files_with_meta(self):
++        result = archive.archive_files([self.box.source("报告.pdf", b"x" * 2048)],
++                                       "bookmark_file")
++        item = result["items"][0]
++        bookmarks.on_show(self.page)                # 与主程序 on_show 同一入口
++        self.assertTrue(has_text(self.root, "报告.pdf"))
++        self.assertTrue(has_text(self.root, "2 KB"))
++        self.assertTrue(os.path.exists(self.box.abs_of(item["rel_path"])))
++
++    def test_remove_keeps_disk_copy(self):
++        result = archive.archive_files([self.box.source("报告.pdf")], "bookmark_file")
++        item = result["items"][0]
++        bookmarks.on_show(self.page)
++        deletes = [b for b in find(self.root, ft.IconButton)
++                   if b.icon == ft.icons.DELETE_OUTLINE]
++        deletes[-1].on_click(None)
++        self.assertEqual(db.list_bookmark_files(), [])
++        self.assertTrue(os.path.exists(self.box.abs_of(item["rel_path"])),
++                        "移除记录不删磁盘副本")
++        self.assertTrue(has_text(self.root, "收藏夹里还没有文件"))
++
++    def test_add_button_opens_picker(self):
++        picker = [c for c in self.page.overlay if isinstance(c, ft.FilePicker)]
++        self.assertEqual(len(picker), 1)
++        called = []
++        picker[0].pick_files = lambda **kwargs: called.append(kwargs)
++        labelled_button(self.root, "添加文件").on_click(None)
++        self.assertTrue(called)
++        self.assertTrue(called[0].get("allow_multiple"))
++
++
++class InventoryAttachmentTests(unittest.TestCase):
++
++    def setUp(self):
++        self.box = Sandbox().__enter__()
++        db.init_db()
++        db.add_inventory("数据线", 2, "根", "抽屉", 0, None)
++        self.item_id = db.list_inventory()[0]["id"]
++        self.page = FakePage()
++        self.root = inventory.build(self.page)
++
++    def tearDown(self):
++        self.box.__exit__()
++
++    def attach(self, name="说明书.pdf"):
++        return archive.archive_files([self.box.source(name)], "inventory_attachment",
++                                     item_id=self.item_id)
++
++    def test_tooltip_shows_attachment_count(self):
++        buttons = [b for b in find(self.root, ft.IconButton)
++                   if b.icon == ft.icons.ATTACH_FILE]
++        self.assertEqual(len(buttons), 1)
++        self.assertIn("0", buttons[0].tooltip)
++        self.attach()
++        inventory.on_show(self.page)
++        buttons = [b for b in find(self.root, ft.IconButton)
++                   if b.icon == ft.icons.ATTACH_FILE]
++        self.assertIn("1", buttons[0].tooltip)
++
++    def test_dialog_lists_and_removes_attachment(self):
++        result = self.attach()
++        inventory.on_show(self.page)
++        button = [b for b in find(self.root, ft.IconButton)
++                  if b.icon == ft.icons.ATTACH_FILE][0]
++        button.on_click(None)
++        dlg = self.page.opened[-1]
++        self.assertIn("附件 · 数据线", texts(dlg))
++        self.assertTrue(has_text(dlg, "说明书.pdf"))
++        delete = [b for b in find(dlg, ft.IconButton)
++                  if b.icon == ft.icons.DELETE_OUTLINE][0]
++        delete.on_click(None)
++        self.assertEqual(db.list_inventory_attachments(self.item_id), [])
++        self.assertTrue(os.path.exists(self.box.abs_of(result["items"][0]["rel_path"])),
++                        "移除附件记录不删磁盘文件")
++        self.assertTrue(has_text(dlg, "这个物品还没有附件"))
++
++
++class DashboardTodoTests(unittest.TestCase):
++
++    def setUp(self):
++        self.box = Sandbox().__enter__()
++        db.init_db()
++        self.page = FakePage()
++        self.root = dashboard.build(self.page)
++
++    def tearDown(self):
++        self.box.__exit__()
++
++    def todo_input(self):
++        for field in find(self.root, ft.TextField):
++            if field.hint_text and "待办" in field.hint_text:
++                return field
++        raise AssertionError("找不到待办输入框")
++
++    def test_empty_state(self):
++        self.assertTrue(has_text(self.root, "待办"))
++        self.assertTrue(has_text(self.root, "暂无待办"))
++
++    def test_add_via_submit(self):
++        field = self.todo_input()
++        field.value = "交实验报告"
++        field.on_submit(None)
++        self.assertEqual([t["text"] for t in db.list_todos()], ["交实验报告"])
++        self.assertEqual(field.value, "", "提交后清空输入框")
++        self.assertTrue(has_text(self.root, "交实验报告"))
++        self.assertTrue(has_text(self.root, "0/1"))
++
++    def test_toggle_done_updates_title(self):
++        db.add_todo("买打印纸")
++        dashboard.on_show(self.page)
++        box = find(self.root, ft.Checkbox)[0]
++        box.value = True
++        box.on_change(None)
++        self.assertEqual(db.todo_stats(), {"open": 0, "done": 1, "total": 1})
++        self.assertTrue(has_text(self.root, "1/1"))
++        self.assertTrue(has_text(self.root, "暂无待办"))
++
++    def test_delete_removes_todo(self):
++        db.add_todo("还书")
++        dashboard.on_show(self.page)
++        close = [b for b in find(self.root, ft.IconButton)
++                 if b.icon == ft.icons.CLOSE][0]
++        close.on_click(None)
++        self.assertEqual(db.list_todos(), [])
++        self.assertTrue(has_text(self.root, "暂无待办"))
++
++    def test_shows_due_date(self):
++        db.add_todo("期末复习", "2026-12-31")
++        dashboard.on_show(self.page)
++        self.assertTrue(has_text(self.root, "2026-12-31"))
++
++
++class SettingsArchiveEntryTests(unittest.TestCase):
++
++    def setUp(self):
++        self.box = Sandbox().__enter__()
++        db.init_db()
++        self.page = FakePage()
++        self.root = settings_page.build(self.page)
++
++    def tearDown(self):
++        self.box.__exit__()
++
++    def test_entry_row_and_counts(self):
++        self.assertTrue(has_text(self.root, "归档记录与撤销"))
++        button = [b for b in find(self.root, ft.TextButton)
++                  if b.text == "归档记录"]
++        self.assertEqual(len(button), 1)
++        self.assertTrue(has_text(self.root, "可撤销 0 条"))
++
++    def test_entry_opens_dialog(self):
++        button = [b for b in find(self.root, ft.TextButton)
++                  if b.text == "归档记录"][0]
++        button.on_click(None)
++        self.assertTrue(self.page.opened)
++        self.assertIn("归档记录", texts(self.page.opened[-1]))
++        archive_view._OPEN_VIEWS.clear()
++
++
++class OpenPathTests(unittest.TestCase):
++
++    def test_missing_path_returns_false(self):
++        self.assertFalse(components.open_path(None))
++        self.assertFalse(components.open_path("/no/such/file.pdf"))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/ui/components.py b/ui/components.py
+index 1c599d5..eac1964 100644
+--- a/ui/components.py
++++ b/ui/components.py
+@@ -394,6 +394,26 @@ def suggest_chips(skin, items, on_pick, empty_text=None):
+         controls, spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER))
+ 
+ 
++# ---------------------------------------------------------------
++# 打开本地文件（收藏夹文件 / 库存附件）
++# ---------------------------------------------------------------
++
++def open_path(path) -> bool:
++    """用系统默认程序打开本地文件；文件不存在或打开失败返回 False。"""
++    text = str(path or "")
++    if not text or not os.path.isfile(text):
++        return False
++    try:
++        if os.name == "nt":
++            os.startfile(text)                  # noqa: S606（Windows 默认程序）
++            return True
++        import pathlib
++        import webbrowser
++        return webbrowser.open(pathlib.Path(text).absolute().as_uri())
++    except Exception:
++        return False
++
++
+ # ---------------------------------------------------------------
+ # 凭证缩略图
+ # ---------------------------------------------------------------
+-- 
+2.47.3
+
