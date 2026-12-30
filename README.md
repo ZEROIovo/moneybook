@@ -17,7 +17,7 @@
 | **库存 Inventory** | 物品数量增减（±1 快捷按钮）、存放位置、低库存标记与预警计数 |
 | **收藏夹 Bookmarks** | 收藏网站标题 / 链接，支持搜索，一键用系统浏览器打开 |
 | **密码本 Secrets** | 主密码解锁后查看条目，密码以 `••••••` 显示，一键复制到剪贴板 |
-| **悬浮小窗 FilePanel** | 文件中转站：暂存待整理的文件，批量勾选，**复制 / 移动** 双模式，选择目标文件夹，同名自动重命名，记住窗口位置并吸附屏幕边缘 |
+| **悬浮文件中转小窗** | 由 PySide6 宿主承载（`panels/file_shelf.py`）：置顶、可拖动、松手吸附屏幕边缘、记住位置；拖入文件按内置规则归档到收藏夹·文件或库存附件（复制校验、同名重命名、可整批撤销） |
 
 ---
 
@@ -28,8 +28,7 @@
 - **依赖**（见 `requirements.txt`）：
   - `flet==0.24.1`（锁定版本：0.21.2 没有 `page.window`；1.1.x 移除 `ft.app` / `ft.colors` / `ElevatedButton` / `Page.set_clipboard`，装到就起不来；0.24.1 是当前骨架零改动可运行的版本）
   - `cryptography>=42.0.0`
-
-> 小窗的「选择文件夹」功能依赖 Python 自带的 `tkinter`，Windows 官方安装包默认自带，无需额外安装。
+  - `PySide6-Essentials==6.8.1`（宿主：全局热键、快速记账输入条、悬浮文件中转小窗）
 
 ---
 
@@ -111,7 +110,10 @@ moneybook/
 ├─ trayapi.py           # Windows 开机自启（.url → .bat）
 ├─ winapi.py            # M3 系统状态：全系统空闲秒数、锁屏检测（非 Windows 安全空操作）
 ├─ winclip.py           # M3 剪贴板：明文 + 一次性 token 的读写清（非 Windows 安全空操作）
-├─ filepanel.py         # 悬浮文件中转小窗（主应用内组件）
+├─ panels/              # PySide6 宿主（零 DB 依赖）：热键、快速记账输入条、悬浮文件中转小窗
+│  ├─ host.py           # 宿主入口：一进程多窗 + IPC 分发
+│  ├─ file_shelf.py     # 悬浮文件中转小窗（拖入 / 磁吸 / 置顶）
+│  └─ shelf_geometry.py # 小窗吸附与多屏夹回（纯函数，可单测）
 ├─ ui/
 │  ├─ __init__.py
 │  ├─ nav.py            # 底部 dock：主题 tokens + Dock 组件

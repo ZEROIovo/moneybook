@@ -37,7 +37,7 @@ from datetime import datetime
 
 import db
 import settings
-from services import attachments
+from services import attachments, drop_rules
 
 # 归档根目录（相对 attachments/）
 ARCHIVE_ROOT = "archive"
@@ -49,7 +49,8 @@ MAX_FILE_BYTES = 200 * 1024 * 1024
 MAX_BATCH_BYTES = 1024 * 1024 * 1024
 
 # 拒绝直接归档的类型（需求 §12.4：提示压缩为 zip 后再拖入）
-BLOCKED_EXTS = frozenset({".lnk", ".exe", ".bat", ".cmd", ".ps1", ".msi", ".com", ".scr"})
+# 清单由 services/drop_rules.py 统一维护，小窗的即时判定用的是同一份。
+BLOCKED_EXTS = drop_rules.BLOCKED_EXTS
 
 # 文件名清洗（Windows 非法字符 + 保留名 + 超长）
 _NAME_MAX = 120

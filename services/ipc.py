@@ -28,10 +28,14 @@ HOST_COMMANDS = frozenset({
     "show", "hide", "toggle", "shutdown", "ping",
     "set_theme", "set_context", "set_hotkey", "test_hotkey",
     "set_hotkey_enabled", "entry_result",
+    # 多窗口：悬浮文件中转小窗
+    "shelf_show", "shelf_hide", "shelf_toggle", "shelf_config", "archive_result",
 })
 HOST_EVENTS = frozenset({
     "host_ready", "host_exiting", "hotkey_pressed", "hotkey_conflict",
     "hotkey_result", "hotkey_test", "quick_entry_submit", "quick_entry_dismissed",
+    # 多窗口：拖入 / 几何 / 显隐
+    "drop_received", "geometry_changed", "shelf_visibility",
     "pong", "log",
 })
 

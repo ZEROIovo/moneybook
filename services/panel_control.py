@@ -25,14 +25,18 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOST_SCRIPT = os.path.join(ROOT, "panels", "host.py")
 
 
-def host_launch_command(data_dir=None, db_path=None, address=None, hotkey=None):
-    """返回 (argv, error)。打包态优先找同目录 / 相邻目录的 MoneyBookPanels.exe。"""
+def host_launch_command(data_dir=None, db_path=None, address=None, hotkey=None,
+                        enable_hotkey=True):
+    """返回 (argv, error)。打包态优先找同目录 / 相邻目录的 MoneyBookPanels.exe。
+
+    enable_hotkey=False：只为小窗拉起宿主（不注册全局热键）。
+    """
     data_dir = data_dir or db.DATA_DIR
     db_path = db_path or db.DB_PATH
     address = address or ipc.pipe_address(data_dir)
     args = ["--data-dir", data_dir, "--db", db_path, "--pipe", address]
-    if hotkey:
-        args += ["--hotkey", str(hotkey), "--enable-hotkey"]
+    if enable_hotkey:
+        args += ["--hotkey", str(hotkey or settings.quick_hotkey()), "--enable-hotkey"]
 
     override = os.environ.get("MONEYBOOK_PANELS_EXE")
     if override:
@@ -81,19 +85,20 @@ class PanelHostControl:
             except Exception:
                 pass
 
-    def start(self, hotkey=None) -> dict:
+    def start(self, hotkey=None, enable_hotkey=True) -> dict:
         """拉起宿主；已运行则只同步热键与上下文。"""
         with self._lock:
-            return self._start_locked(hotkey)
+            return self._start_locked(hotkey, enable_hotkey)
 
-    def _start_locked(self, hotkey=None) -> dict:
+    def _start_locked(self, hotkey=None, enable_hotkey=True) -> dict:
         if self.running:
-            if hotkey:
+            if hotkey and enable_hotkey:
                 self.client.send({"type": "set_hotkey", "hotkey": hotkey})
             self.push_context()
             return {"ok": True, "reused": True}
 
-        argv, error = host_launch_command(hotkey=hotkey or settings.quick_hotkey())
+        argv, error = host_launch_command(
+            hotkey=hotkey or settings.quick_hotkey(), enable_hotkey=enable_hotkey)
         if error:
             self._status("host_unavailable", error)
             return {"ok": False, "error": error}
@@ -140,6 +145,23 @@ class PanelHostControl:
         except Exception:
             return False
         return self.client.send({"type": "set_context", "context": context})
+
+    def push_shelf_config(self, rect=None, theme="dark"):
+        """下发小窗配置（位置、主题、归档设置、库存物品清单）。"""
+        if not (self.client and self.client.connected):
+            return False
+        from services import shelf_service                 # 延迟导入，避免测试副作用
+        try:
+            config = shelf_service.build_host_config(rect=rect, theme=theme)
+        except Exception:
+            return False
+        return self.client.send({"type": "shelf_config", "config": config})
+
+    def shelf_show(self) -> bool:
+        return self.send({"type": "shelf_show"})
+
+    def shelf_hide(self) -> bool:
+        return self.send({"type": "shelf_hide"})
 
     def send(self, message: dict) -> bool:
         if not (self.client and self.client.connected):

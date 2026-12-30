@@ -3,10 +3,13 @@ panels/host.py — MoneyBook 原生宿主入口（PySide6，一进程多窗，�
 
 ADR-013 §3.3 / §9.1：
   - 不 import db、不打开 SQLite；几何、分类、账户全部由主程序推送；
+  - 一进程多窗：快速记账输入条 + 悬浮文件中转小窗（file_shelf）共用一条 IPC；
   - 主 → 宿主：show / hide / toggle / set_context / set_theme / set_hotkey /
-    test_hotkey / set_hotkey_enabled / entry_result / ping / shutdown
+    test_hotkey / set_hotkey_enabled / entry_result / shelf_show / shelf_hide /
+    shelf_toggle / shelf_config / archive_result / ping / shutdown
   - 宿主 → 主：host_ready / hotkey_pressed / hotkey_conflict / hotkey_result /
-    hotkey_test / quick_entry_submit / quick_entry_dismissed / host_exiting
+    hotkey_test / quick_entry_submit / quick_entry_dismissed / drop_received /
+    geometry_changed / shelf_visibility / host_exiting
   - 启动参数 --data-dir 与 --db 必须自洽，否则拒绝启动（防两个库）。
 
 启动（开发态）：
@@ -31,6 +34,7 @@ if ROOT not in sys.path:
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
+from panels.file_shelf import FileShelfWindow
 from panels.host_args import validate as validate_host_args
 from panels.hotkey import (HOTKEY_ID_MAIN, MessageWindow, NullHotkeyBackend,
                            Win32HotkeyBackend)
@@ -63,6 +67,12 @@ class Host(QObject):
         self.window.submitted.connect(self._on_submit)
         self.window.dismissed.connect(
             lambda: self._send({"type": "quick_entry_dismissed"}))
+
+        # 第二个窗口：悬浮文件中转小窗（拖入 + 磁吸）；同样零 DB 依赖
+        self.shelf = FileShelfWindow(mode=args.theme)
+        self.shelf.drop_received.connect(self._on_drop)
+        self.shelf.geometry_changed.connect(self._on_shelf_geometry)
+        self.shelf.visibility_changed.connect(self._on_shelf_visibility)
 
         # 热键最后注册：唯一可能失败的能力，失败不影响输入条本身
         self.msg_window = MessageWindow()
@@ -138,7 +148,9 @@ class Host(QObject):
             self.window.set_context(msg.get("context") or {})
             return
         if typ == "set_theme":
-            self.window.set_theme(msg.get("mode") or "dark")
+            mode = msg.get("mode") or "dark"
+            self.window.set_theme(mode)
+            self.shelf.set_theme(mode)
             return
         if typ == "show":
             self.window.show_at_cursor()
@@ -166,6 +178,21 @@ class Host(QObject):
                 self.window.show_error(msg.get("error") or "没记上，请重试",
                                        text=msg.get("text") or self.window.draft)
             return
+        if typ == "shelf_show":
+            self.shelf.show_shelf()
+            return
+        if typ == "shelf_hide":
+            self.shelf.hide_shelf()
+            return
+        if typ == "shelf_toggle":
+            self.shelf.toggle()
+            return
+        if typ == "shelf_config":
+            self.shelf.apply_config(msg.get("config") or {})
+            return
+        if typ == "archive_result":
+            self.shelf.on_archive_result(msg)
+            return
         if typ == "shutdown":
             self._reply(msg.get("req_id"), type="host_exiting", ok=True)
             QTimer.singleShot(30, self.app.quit)
@@ -179,6 +206,7 @@ class Host(QObject):
             "type": "host_ready",
             "capabilities": {
                 "quick_entry": True,
+                "file_shelf": True,
                 "hotkey": bool(self.hotkey_status.get("ok")),
             },
             "hotkey": self.manager.current.text if self.manager.current else None,
@@ -251,6 +279,22 @@ class Host(QObject):
         self._reply(msg.get("req_id"), type="hotkey_result", **result)
 
     # -----------------------------------------------------------
+    # 小窗事件（拖入 / 几何 / 显隐）
+    # -----------------------------------------------------------
+    def _on_drop(self, payload):
+        data = {"type": "drop_received", "ts": time.time()}
+        data.update(payload or {})
+        self._send(data)
+
+    def _on_shelf_geometry(self, payload):
+        data = {"type": "geometry_changed", "window": "file_shelf"}
+        data.update(payload or {})
+        self._send(data)
+
+    def _on_shelf_visibility(self, visible):
+        self._send({"type": "shelf_visibility", "visible": bool(visible)})
+
+    # -----------------------------------------------------------
     # 提交
     # -----------------------------------------------------------
     def _on_submit(self, text):
@@ -261,6 +305,10 @@ class Host(QObject):
     # -----------------------------------------------------------
     def _cleanup(self):
         self._stop.set()
+        try:
+            self.shelf.hide()
+        except Exception:
+            pass
         try:
             if self.manager.registered and self.manager.current:
                 self.backend.unregister(self.manager.current)

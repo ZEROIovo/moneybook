@@ -6,7 +6,7 @@ main.py — MoneyBook 主入口
   2. 应用外壳：M2 皮肤/背景 + 底部导航（NAV_ITEMS 注册的页面 + 工具箱面板）
      + 金色「＋ 记一笔」快捷入口
   3. 页面缓存 + on_show 刷新；NAV_ITEMS 注册契约不变
-  4. 按设置加载悬浮文件中转小窗（主应用内组件）
+  4. 按设置经 PySide6 宿主加载悬浮文件中转小窗（panels/file_shelf.py）
 
 底部导航实现在 ui/nav.py；皮肤 token 见 ui/skin.py。
 M3：密码本自动锁（闲置 / 锁屏 / 休眠恢复）与复制后剪贴板清除在这里接线。
@@ -22,9 +22,9 @@ import db
 import settings
 from pages import dashboard, ledger, inventory, bookmarks, secrets
 from pages import settings as settings_page
-from filepanel import FilePanel
 from panels.hotkey_core import CANDIDATE_HOTKEYS
-from services import clipboard_guard, panel_control, quick_entry_service
+from services import (clipboard_guard, panel_control, quick_entry_service,
+                      shelf_service)
 from services.secrets_session import AutoLockMonitor
 from services.secrets_session import session as secrets_session
 from ui import components
@@ -87,10 +87,9 @@ def main(page: ft.Page):
         padding=ft.padding.only(left=32, right=32, top=24, bottom=0),
     )
 
-    # 悬浮小窗实例（可空）
-    panel = None
+    # 悬浮小窗由 PySide6 宿主承载（panels/file_shelf.py），主程序只发命令/收事件
 
-    # ---- M3：全局热键快速记账（宿主进程事件经队列回到 Flet 主线程）----
+    # ---- M3：全局热键快速记账 + 悬浮文件中转小窗（同一宿主进程，经队列回 Flet 主线程）----
     quick_entry_events = queue.Queue()
     quick_host = panel_control.PanelHostControl(
         on_event=lambda msg: quick_entry_events.put(("event", msg)),
@@ -117,6 +116,8 @@ def main(page: ft.Page):
         page.update()
         if hasattr(mod, "on_show"):
             mod.on_show(page)
+        if quick_host.running:              # 设置页改动后回到其它页时刷新小窗配置
+            page.run_task(refresh_shelf_config)
         if focus and hasattr(mod, "focus_amount"):
             mod.focus_amount(page)
 
@@ -127,16 +128,10 @@ def main(page: ft.Page):
         if hasattr(ledger, "focus_amount"):
             ledger.focus_amount(page)
 
-    # ---- 悬浮小窗开关 ----
+    # ---- 悬浮小窗开关（切到宿主：shelf_show / shelf_hide）----
     def toggle_panel(e=None):
-        nonlocal panel
-        on = not settings.panel_enabled()
-        settings.set_panel_enabled(on)
-        if on and panel is None:
-            panel = FilePanel(page)
-            panel.show()
-        elif panel is not None:
-            panel.toggle()
+        settings.set_panel_enabled(not settings.panel_enabled())
+        page.run_task(apply_panel_state)
         if quick.visible:                   # 面板开着时同步行尾「开 / 关」
             quick.content = panel_body()
             page.update()
@@ -168,7 +163,12 @@ def main(page: ft.Page):
         refresh_tool_panel()
 
     async def stop_quick_host():
-        await asyncio.to_thread(quick_host.stop)
+        if settings.panel_enabled():
+            # 小窗还开着：只停热键，宿主进程留着
+            await asyncio.to_thread(
+                quick_host.send, {"type": "set_hotkey_enabled", "enabled": False})
+        else:
+            await asyncio.to_thread(quick_host.stop)
         refresh_tool_panel()
 
     def toggle_quick_entry(e=None):
@@ -176,6 +176,55 @@ def main(page: ft.Page):
         settings.set_quick_entry_enabled(on)
         refresh_tool_panel()
         page.run_task(start_quick_host if on else stop_quick_host)
+
+    # ---- 悬浮小窗：位置记忆 / 配置下发 / 显隐 ----
+    def panel_rect():
+        pos = settings.panel_pos()
+        return {"x": pos[0], "y": pos[1]} if pos else None
+
+    def push_shelf_config():
+        return quick_host.push_shelf_config(panel_rect(), host_theme_mode())
+
+    async def refresh_shelf_config():
+        if quick_host.running:
+            await asyncio.to_thread(push_shelf_config)
+
+    async def apply_panel_state():
+        """按设置显示 / 隐藏小窗；需要时拉起宿主（不因此注册全局热键）。"""
+        on = settings.panel_enabled()
+        if not quick_host.running:
+            if not on:
+                refresh_tool_panel()
+                return
+            result = await asyncio.to_thread(
+                quick_host.start,
+                settings.quick_hotkey() if settings.quick_entry_enabled() else None,
+                settings.quick_entry_enabled())
+            if not result.get("ok"):
+                settings.set_panel_enabled(False)
+                components.toast(page, "小窗未开启：%s" % (result.get("error") or "宿主不可用"),
+                                 kind="error")
+                refresh_tool_panel()
+                return
+            quick_host.send({"type": "set_theme", "mode": host_theme_mode()})
+        await asyncio.to_thread(push_shelf_config)
+        quick_host.send({"type": "shelf_show" if on else "shelf_hide"})
+        refresh_tool_panel()
+
+    async def apply_drop(msg):
+        """宿主拖入 → 归档落地 → 回执（工作线程，避免大文件复制卡住 UI）。"""
+        reply = await asyncio.to_thread(shelf_service.handle_drop, msg)
+        payload = {"type": "archive_result", "request_id": msg.get("request_id")}
+        payload.update(reply)
+        quick_host.send(payload)
+        if reply.get("ok"):
+            components.toast(page, reply.get("message") or "已归档")
+            for key, mod in (("bookmarks", bookmarks), ("inventory", inventory),
+                             ("dashboard", dashboard)):
+                if key in cache and hasattr(mod, "on_show"):
+                    mod.on_show(page)
+        else:
+            components.toast(page, reply.get("error") or "归档失败", kind="error")
 
     def handle_quick_event(msg):
         """宿主事件（已回到 Flet 主线程）。"""
@@ -208,7 +257,20 @@ def main(page: ft.Page):
                 components.toast(
                     page, "快速记账热键不可用：%s"
                     % (msg.get("hotkey_error") or "被其他程序占用"), kind="error")
+            page.run_task(refresh_shelf_config)
             refresh_tool_panel()
+        elif typ == "drop_received":
+            page.run_task(apply_drop, msg)
+        elif typ == "geometry_changed" and msg.get("window") == "file_shelf":
+            try:
+                settings.set_panel_pos(int(msg.get("x")), int(msg.get("y")))
+            except (TypeError, ValueError):
+                pass
+        elif typ == "shelf_visibility":
+            visible = bool(msg.get("visible"))
+            if settings.panel_enabled() != visible:
+                settings.set_panel_enabled(visible)
+                refresh_tool_panel()
 
     def handle_quick_status(msg):
         typ = msg.get("type")
@@ -450,15 +512,12 @@ def main(page: ft.Page):
     # ---- 默认页 ----
     switch(NAV_ITEMS[0][0])
 
-    # ---- M3：宿主事件轮询 + 按设置启动快速记账 ----
+    # ---- M3：宿主事件轮询 + 按设置启动快速记账 / 悬浮小窗 ----
     page.run_task(quick_entry_loop)
     if settings.quick_entry_enabled():
         page.run_task(start_quick_host)
-
-    # ---- 若设置里小窗已开启，加载小窗（随主应用启动）----
     if settings.panel_enabled():
-        panel = FilePanel(page)
-        panel.show()
+        page.run_task(apply_panel_state)
 
     # ---- M3：自动锁轮询（闲置 / 锁屏 / 休眠恢复）----
     monitor = AutoLockMonitor()
