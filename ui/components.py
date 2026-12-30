@@ -395,6 +395,26 @@ def suggest_chips(skin, items, on_pick, empty_text=None):
 
 
 # ---------------------------------------------------------------
+# 打开本地文件（收藏夹文件 / 库存附件）
+# ---------------------------------------------------------------
+
+def open_path(path) -> bool:
+    """用系统默认程序打开本地文件；文件不存在或打开失败返回 False。"""
+    text = str(path or "")
+    if not text or not os.path.isfile(text):
+        return False
+    try:
+        if os.name == "nt":
+            os.startfile(text)                  # noqa: S606（Windows 默认程序）
+            return True
+        import pathlib
+        import webbrowser
+        return webbrowser.open(pathlib.Path(text).absolute().as_uri())
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------
 # 凭证缩略图
 # ---------------------------------------------------------------
 
