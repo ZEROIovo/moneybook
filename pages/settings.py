@@ -4,7 +4,7 @@ pages/settings.py — 正式设置页（M3 交接 §4.2 / 需求 v1.3 §12）
 范围（本轮）：
   - 节奏条口径与公式显示：rhythm_basis / rhythm_show_formula
   - 密码本：查看时长、复制后剪贴板清空时长、自动锁阈值（secret_*）
-  - 拖入归档：archive_* 设置键（归档页面与小窗拖入另行排期）
+  - 拖入归档：archive_* 设置键 + 「归档记录」撤销入口（ui/archive_view.py）
   - 整库备份与还原入口：db.backup_to / db.restore_from
   - 存储状态：db.journal_status() 降级提示 + 数据目录
 
@@ -24,6 +24,7 @@ import flet as ft
 import db
 import settings
 from services import backup as backup_service
+from ui import archive_view
 from ui import components
 from ui import skin as skin_mod
 
@@ -254,6 +255,26 @@ def build(page: ft.Page):
                                     settings.archive_undo_limit, v),
         1, 1000, "条", "撤销记录上限")
 
+    # ---------- 归档记录（撤销入口）----------
+    records_hint = ft.Text("", size=12, color=skin.text3, text_align=ft.TextAlign.RIGHT)
+    records_btn = ft.TextButton(
+        "归档记录", icon=ft.icons.HISTORY,
+        style=ft.ButtonStyle(color=skin.accent),
+        on_click=lambda e: archive_view.open_archive_dialog(
+            page, skin, on_changed=refresh))
+
+    def refresh_record_counts():
+        """可撤销 / 已撤销条数（撤销后由对话框回调刷新）。"""
+        try:
+            active = len(db.list_archive_log(limit=None))
+            undone = len(db.list_archive_log(limit=None, include_undone=True)) - active
+        except Exception:
+            active = undone = 0
+        records_hint.value = "可撤销 %d 条 · 已撤销 %d 条" % (active, undone)
+
+    records_box = ft.Column([records_btn, records_hint], spacing=0, tight=True,
+                            horizontal_alignment=ft.CrossAxisAlignment.END)
+
     archive_panel = components.entry_panel(skin, "拖入归档", ft.Column([
         row("启用拖入归档", archive_sw, "关闭时小窗不接收文件拖入"),
         row("归档前确认", ask_sw, "每次拖入先选目标；可勾选「同类文件以后都这样」"),
@@ -263,6 +284,8 @@ def build(page: ft.Page):
         row("撤销记录保留", undo_days_row, "与条数上限先到者为准"),
         row("撤销记录上限", undo_limit_row),
         row("相同文件重复提示", dup_sw, "按 SHA-256 判断，只提示不拦截"),
+        row("归档记录与撤销", records_box,
+            "单条或整批撤销，撤销后归档副本删除、源文件不动"),
     ], spacing=14))
 
     # ---------- 备份与还原 ----------
@@ -409,6 +432,7 @@ def build(page: ft.Page):
                                 (undo_limit_row, settings.archive_undo_limit)):
             control.controls[0].value = str(getter())
             control.controls[0].error_text = None
+        refresh_record_counts()
         refresh_journal()
         if update:
             page.update()

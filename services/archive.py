@@ -7,7 +7,8 @@ services/archive.py — 拖入归档与撤销（需求 v1.3 §12.4 / ADR-013 §2
      任一步失败都删副本、源文件不动。
   2. undo_batch() / undo_archive()：按 `batch_id` 整批或按单条撤销——删业务记录、
      删归档副本、写 `undone_at`；源文件从不碰。
-  3. list_records() / purge_expired()：归档记录列表与保留期清理（只删日志行）。
+  3. list_records() / purge_expired() / within_retention()：归档记录列表、
+     保留期清理（只删日志行）与撤销保留期判定（UI 撤销入口用）。
 
 约定：
   - 归档文件放 `attachments/archive/bookmarks/YYYY/MM/` 与
@@ -33,7 +34,7 @@ import os
 import re
 import shutil
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import db
 import settings
@@ -416,6 +417,40 @@ def list_records(limit=50, offset=0, include_undone=False, kind=None,
     """归档记录（默认只看未撤销的）；target_exists=0 表示目标记录已删除。"""
     return db.list_archive_log(include_undone=include_undone, kind=kind,
                                batch_id=batch_id, limit=limit, offset=offset)
+
+
+def _parse_when(value):
+    """archive_log.created_at（YYYY-MM-DDTHH:MM:SS）→ datetime；解析不了返回 None。"""
+    text = str(value or "").strip().replace("T", " ")
+    for fmt, size in (("%Y-%m-%d %H:%M:%S", 19), ("%Y-%m-%d %H:%M", 16),
+                      ("%Y-%m-%d", 10)):
+        try:
+            return datetime.strptime(text[:size], fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def retention_days():
+    """撤销保留天数（settings.archive_undo_days；≤0 表示不限制）。"""
+    try:
+        return int(settings.archive_undo_days())
+    except (TypeError, ValueError):
+        return 30
+
+
+def within_retention(created_at, now=None, days=None):
+    """该归档记录是否还在撤销保留期内（时间解析不了按「在期内」处理，不阻断撤销）。"""
+    if days is None:
+        days = retention_days()
+    days = int(days or 0)
+    if days <= 0:
+        return True
+    when = _parse_when(created_at)
+    if when is None:
+        return True
+    return (now or datetime.now()) - when <= timedelta(days=days)
+
 
 
 def purge_expired(days=None, keep=None):

@@ -27,6 +27,7 @@ from services import (clipboard_guard, panel_control, quick_entry_service,
                       shelf_service)
 from services.secrets_session import AutoLockMonitor
 from services.secrets_session import session as secrets_session
+from ui import archive_view
 from ui import components
 from ui import skin as skin_mod
 from ui.nav import DOCK_HEIGHT, Dock, tokens
@@ -218,13 +219,38 @@ def main(page: ft.Page):
         payload.update(reply)
         quick_host.send(payload)
         if reply.get("ok"):
-            components.toast(page, reply.get("message") or "已归档")
-            for key, mod in (("bookmarks", bookmarks), ("inventory", inventory),
-                             ("dashboard", dashboard)):
-                if key in cache and hasattr(mod, "on_show"):
-                    mod.on_show(page)
+            message = reply.get("message") or "已归档"
+            batch_id = reply.get("batch_id")
+            if batch_id:
+                # 撤销入口：按设置里的保留期生效（ui/archive_view.undo_now 校验）
+                components.toast(page, message, action_label="撤销",
+                                 on_action=lambda: undo_archive(batch_id))
+            else:
+                components.toast(page, message)
+            refresh_pages("bookmarks", "inventory", "dashboard")
         else:
             components.toast(page, reply.get("error") or "归档失败", kind="error")
+
+    def refresh_pages(*keys):
+        """刷新已建好的页面（撤销 / 归档后保持列表与统计一致）。"""
+        changed = False
+        for key in keys:
+            mod = dict((k, m) for k, _, _, m in NAV_ITEMS).get(key)
+            if key in cache and mod is not None and hasattr(mod, "on_show"):
+                mod.on_show(page)
+                changed = True
+        if changed:
+            page.update()
+
+    def undo_archive(batch_id):
+        """toast 上的「撤销」：整批撤销本次拖入（删副本与记录，源文件不动）。"""
+        outcome = archive_view.undo_now(batch_id=batch_id)
+        if outcome.get("ok"):
+            components.toast(page, outcome.get("message") or "已撤销")
+            refresh_pages("bookmarks", "inventory", "dashboard", "settings")
+            archive_view.refresh_views()
+        else:
+            components.toast(page, outcome.get("error") or "撤销失败", kind="error")
 
     def handle_quick_event(msg):
         """宿主事件（已回到 Flet 主线程）。"""

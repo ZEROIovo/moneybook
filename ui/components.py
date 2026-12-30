@@ -335,8 +335,13 @@ def empty_state(skin, icon, title, desc, action_label=None, on_action=None):
     )
 
 
-def toast(page, message, kind="success", action_label=None, on_action=None):
-    """SnackBar：成功金底深字 / 失败赤陶白字 / 提示对话框色。"""
+def toast(page, message, kind="success", action_label=None, on_action=None,
+          duration=None):
+    """SnackBar：成功金底深字 / 失败赤陶白字 / 提示对话框色。
+
+    action_label + on_action：带动作按钮的 toast（如归档后的「撤销」）；
+    有动作时默认停留 8 秒，给用户反应时间。
+    """
     skin = _toast_skin(page)
     if kind == "error":
         bg, fg, close = skin.danger, "#FFFFFF", True
@@ -344,9 +349,11 @@ def toast(page, message, kind="success", action_label=None, on_action=None):
         bg, fg, close = skin.accent, skin.on_accent, False
     else:
         bg, fg, close = skin.dialog, skin.text, False
+    if duration is None:
+        duration = 6000 if kind == "error" else (8000 if action_label else 3000)
     page.snack_bar = ft.SnackBar(
         content=ft.Text(message, color=fg, size=12),
-        bgcolor=bg, duration=3000 if kind != "error" else 6000,
+        bgcolor=bg, duration=duration,
         show_close_icon=close,
         action=action_label, on_action=(lambda e: on_action()) if on_action else None,
     )
