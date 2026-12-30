@@ -2,7 +2,7 @@
 
 职责：
   - tokens(page)：按当前主题（含 SYSTEM 跟随系统）产出配色
-  - Dock：四宫格启动按钮 + 5 个药丸 Tab + 右侧工具位（小窗 / 面板）
+  - Dock：四宫格启动按钮 + NAV_ITEMS 药丸 Tab（当前 6 个）+ 右侧工具位（小窗 / 面板）
 
 约定：
   - NAV_ITEMS 原样传入，pages/*.py 的 build(page) 契约不变
@@ -47,7 +47,7 @@ def tokens(page: ft.Page) -> dict:
 
 
 class Dock:
-    """底部导航：启动按钮 + 5 个 Tab + 右侧工具位。"""
+    """底部导航：启动按钮 + NAV_ITEMS 药丸 Tab + 右侧工具位。"""
 
     def __init__(self, page, items, on_select, on_toggle_panel, on_open_panel,
                  extra=None):

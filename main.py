@@ -3,7 +3,7 @@ main.py — MoneyBook 主入口
 
 职责：
   1. 初始化数据库（首次运行自动建表 + 写入学生向默认分类）
-  2. 应用外壳：M2 皮肤/背景 + 底部导航（5 个 Tab + 工具箱面板）
+  2. 应用外壳：M2 皮肤/背景 + 底部导航（NAV_ITEMS 注册的页面 + 工具箱面板）
      + 金色「＋ 记一笔」快捷入口
   3. 页面缓存 + on_show 刷新；NAV_ITEMS 注册契约不变
   4. 按设置加载悬浮文件中转小窗（主应用内组件）
@@ -21,6 +21,7 @@ import flet as ft
 import db
 import settings
 from pages import dashboard, ledger, inventory, bookmarks, secrets
+from pages import settings as settings_page
 from filepanel import FilePanel
 from panels.hotkey_core import CANDIDATE_HOTKEYS
 from services import clipboard_guard, panel_control, quick_entry_service
@@ -46,6 +47,7 @@ NAV_ITEMS = [
     ("inventory", "库存", ft.icons.INVENTORY_2_OUTLINED, inventory),
     ("bookmarks", "收藏夹", ft.icons.BOOKMARKS_OUTLINED, bookmarks),
     ("secrets", "密码本", ft.icons.KEY_OUTLINED, secrets),
+    ("settings", "设置", ft.icons.SETTINGS_OUTLINED, settings_page),
 ]
 
 DOCK_H = DOCK_HEIGHT   # 底栏高度，与 ui/nav.py 保持一致
@@ -111,7 +113,7 @@ def main(page: ft.Page):
         content.content = cache[key]
         active["key"] = key
         dock.selected = key
-        dock.refresh()                      # 重算 5 个 Tab 的胶囊 / 文字图标 / 黄条
+        dock.refresh()                      # 重算全部 Tab 的胶囊 / 文字图标 / 黄条
         page.update()
         if hasattr(mod, "on_show"):
             mod.on_show(page)
@@ -355,7 +357,6 @@ def main(page: ft.Page):
                 settings.quick_hotkey(), on_click=lambda e: open_hotkey_dialog()),
             row(ft.icons.WB_SUNNY_OUTLINED, "主题", theme_text),
             row(ft.icons.TRANSLATE, "语言", lang_text),
-            row(ft.icons.STORAGE_OUTLINED, "整库备份", "导出 / 还原"),
         ], spacing=6, scroll=ft.ScrollMode.AUTO, expand=True)
 
     def panel_height():

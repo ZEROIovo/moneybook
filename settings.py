@@ -357,6 +357,25 @@ def secret_auto_lock_sec():
     return max(SECRET_AUTO_LOCK_MIN, min(SECRET_AUTO_LOCK_MAX, value))
 
 
+def set_secret_reveal_sec(value):
+    """写入查看时长；不在 5/10/30 内回退 10。"""
+    value = int(value)
+    set_int("secret_reveal_sec", value if value in SECRET_REVEAL_OPTIONS else 10)
+
+
+def set_secret_clip_clear_sec(value):
+    """写入剪贴板清空时长；不在 0/15/30/60/120 内回退 30。"""
+    value = int(value)
+    set_int("secret_clip_clear_sec",
+            value if value in SECRET_CLIP_CLEAR_OPTIONS else 30)
+
+
+def set_secret_auto_lock_sec(value):
+    """写入自动锁阈值，夹到 30–3600 秒。"""
+    set_int("secret_auto_lock_sec",
+            max(SECRET_AUTO_LOCK_MIN, min(SECRET_AUTO_LOCK_MAX, int(value))))
+
+
 # ---------------------------------------------------------------
 # 拖入归档（需求 v1.3 §12.4 / ADR-013 §2.3）
 # 本轮只提供数据层读取，设置页控件另行排期。
