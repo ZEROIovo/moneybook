@@ -155,6 +155,90 @@ def budget_view(status) -> dict:
     }
 
 
+# ---------------------------------------------------------------
+# 生活费节奏条（需求 v1.3 §12.3）
+# ---------------------------------------------------------------
+
+def _money(value) -> str:
+    return "¥%s" % format(float(value or 0), ",.2f")
+
+
+def rhythm_view(status) -> dict:
+    """把 db.rhythm_status() 映射成文案/色调（纯逻辑，便于单测）。
+
+    状态：
+      normal 剩余 > 0，金色「今天还能花」；
+      zero   剩余 = 0 且本月有预算，橙色「今天额度 ¥0.00」；
+      empty  无预算且本月无收入，给「记一笔收入或设置预算」引导；
+      over   已超支，红色只显示超支金额，不显示负的日均额度。
+    """
+    remaining = float(status.get("remaining") or 0)
+    days = int(status.get("days") or 1)
+    basis = status.get("basis") or "balance"
+    basis_label = i18n.t("dashboard.rhythm.basis.%s" % basis,
+                         "预算" if basis == "budget" else "余额")
+    formula = i18n.t("dashboard.rhythm.formula",
+                     "按{basis} · 剩余 {remaining} ÷ {days} 天").format(
+        basis=basis_label, remaining=_money(max(remaining, 0.0)), days=days)
+
+    if status.get("over"):
+        view = {
+            "state": "over", "tone": "danger",
+            "label": i18n.t("dashboard.rhythm.over_label", "本月已超支"),
+            "value": _money(-remaining),
+            "hint": i18n.t("dashboard.rhythm.over_hint", "今日额度按 ¥0.00 计"),
+            "formula": i18n.t("dashboard.rhythm.over_formula",
+                              "按{basis} · 本月已超支").format(basis=basis_label),
+        }
+    elif remaining > 0:
+        view = {
+            "state": "normal", "tone": "accent",
+            "label": i18n.t("dashboard.rhythm.label", "今天还能花"),
+            "value": _money(float(status.get("daily") or 0)),
+            "hint": "",
+            "formula": formula,
+        }
+    elif not status.get("has_budget") and float(status.get("income") or 0) <= 0:
+        view = {
+            "state": "empty", "tone": "muted",
+            "label": i18n.t("dashboard.rhythm.label", "今天还能花"),
+            "value": _money(0),
+            "hint": i18n.t("dashboard.rhythm.guide", "记一笔收入或设置预算"),
+            "formula": formula,
+        }
+    else:
+        view = {
+            "state": "zero", "tone": "warning",
+            "label": i18n.t("dashboard.rhythm.zero_label", "今天额度"),
+            "value": _money(0),
+            "hint": i18n.t("dashboard.rhythm.used_up", "本月额度已用完"),
+            "formula": formula,
+        }
+
+    if status.get("future"):
+        view["formula"] = "%s · %s" % (
+            view["formula"], i18n.t("dashboard.rhythm.future", "含未来日期记录"))
+    return view
+
+
+def rhythm_bar(skin, status, show_formula=True):
+    """仪表盘节奏条：小标题 + 大数字（今天额度 / 已超支）+ 口径小字。"""
+    view = rhythm_view(status)
+    tone = {"danger": skin.danger, "warning": skin.warning,
+            "accent": skin.accent}.get(view["tone"], skin.text2)
+    controls = [
+        ft.Text(view["label"], size=12, color=skin.text2),
+        ft.Text(view["value"], size=32, weight=ft.FontWeight.BOLD, color=tone),
+    ]
+    if view["hint"]:
+        controls.append(ft.Text(view["hint"], size=12,
+                                color=tone if view["state"] in ("over", "zero")
+                                else skin.text2))
+    if show_formula and view["formula"]:
+        controls.append(ft.Text(view["formula"], size=11, color=skin.text3))
+    return ft.Column(controls, spacing=4)
+
+
 def budget_line(skin, status, compact=False, on_set=None):
     view = budget_view(status)
     tone = skin.danger if view["tone"] == "danger" else (

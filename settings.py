@@ -18,13 +18,16 @@ settings.py — MoneyBook 设置管理
   quick_entry_enabled 全局热键快速记账开关：0 / 1（默认 0）
   quick_hotkey     快速记账热键（默认 Ctrl+Alt+M）
   quick_entry_last_category / quick_entry_last_account 上次提交的分类/账户
+  rhythm_enabled   仪表盘生活费节奏条开关（默认 1，需求 v1.3 §12.3）
+  rhythm_basis     节奏条「本月剩余」口径：auto / budget / balance（默认 auto）
+  rhythm_show_formula  是否显示「剩余 ÷ 天数」小字（默认 1）
 """
 
 import json
 import logging
 import re
 
-from db import get_setting, set_setting
+from db import RHYTHM_BASES, get_setting, set_setting
 
 logger = logging.getLogger("moneybook.settings")
 
@@ -44,6 +47,9 @@ DEFAULTS = {
     "quick_hotkey": "Ctrl+Alt+M",
     "quick_entry_last_category": "",
     "quick_entry_last_account": "",
+    "rhythm_enabled": "1",
+    "rhythm_basis": "auto",
+    "rhythm_show_formula": "1",
 }
 
 
@@ -165,6 +171,36 @@ def breakdown_chart():
 
 def set_breakdown_chart(mode):
     set_("ui_breakdown_chart", "pie" if mode not in CHART_MODES else mode)
+
+
+# ---------------------------------------------------------------
+# v1.3 §12.3：仪表盘生活费节奏条（设置项，不建表）
+# ---------------------------------------------------------------
+
+def rhythm_enabled() -> bool:
+    return get_bool("rhythm_enabled", True)
+
+
+def set_rhythm_enabled(value: bool):
+    set_bool("rhythm_enabled", value)
+
+
+def rhythm_basis() -> str:
+    """「本月剩余」口径：auto / budget / balance；非法值回退 auto。"""
+    value = get("rhythm_basis", "auto")
+    return value if value in RHYTHM_BASES else "auto"
+
+
+def set_rhythm_basis(value):
+    set_("rhythm_basis", value if value in RHYTHM_BASES else "auto")
+
+
+def rhythm_show_formula() -> bool:
+    return get_bool("rhythm_show_formula", True)
+
+
+def set_rhythm_show_formula(value: bool):
+    set_bool("rhythm_show_formula", value)
 
 
 # ---------------------------------------------------------------

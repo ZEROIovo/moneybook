@@ -8,6 +8,7 @@ ui/skin.py — 皮肤 / 设计 token（《M2-UI设计.md》v0.4 第 2 节）
 约定：
   - 页面不写死颜色，只引用 Skin 字段；换皮肤只换 token，不改布局。
   - 金色是 UI 唯一强调色；赤陶只表示错误/超支。
+  - 受控例外：warning（橙色）仅用于节奏条「额度刚好用完」，不用于按钮/导航/其他状态。
   - P-16 受控例外：chart.* 仅用于分类占比图，不得用于按钮/导航/状态。
   - 皮肤名存 `setting.ui_skin`（不建表），未知值回退 cutout。
   - 设计稿颜色写成 #RRGGBBAA；Flet 0.24.1 的 Color 使用 #AARRGGBB，
@@ -65,6 +66,7 @@ class Skin:
     accent_tint: str
     on_accent: str
     danger: str
+    warning: str                # 橙色：仅用于节奏条「额度刚好用完」（需求 v1.3 R-3）
     hairline: str
     chart: tuple[str, ...]      # 7 个分类色，按金额排名取用（P-16）
     chart_other: str            # 「其他」暖灰
@@ -95,7 +97,7 @@ _CUTOUT = Skin(
     nav="#B80B0B0C", dialog="#F5141416", input_bg="#0AFFFFFF",
     text="#F4F1EA", text2="#B9B4A9", text3="#7E7A72",
     accent="#C9A227", accent_hover="#E0B83C", accent_tint="#1FC9A227",
-    on_accent="#141310", danger="#D96C5F", hairline="#1FFFFFFF",
+    on_accent="#141310", danger="#D96C5F", warning="#E38B3C", hairline="#1FFFFFFF",
     chart=("#C9A227", "#7FA05C", "#5E9E96", "#7396C0",
            "#9A87C0", "#BE8AA6", "#B08968"),
     chart_other="#8C877E", chart_track="#0FFFFFFF", chart_label="#141310",
@@ -114,7 +116,7 @@ _SOLID = Skin(
     nav="#F2121214", dialog="#1A1A1D", input_bg="#1F1F23",
     text="#F4F1EA", text2="#B9B4A9", text3="#7E7A72",
     accent="#C9A227", accent_hover="#E0B83C", accent_tint="#1FC9A227",
-    on_accent="#141310", danger="#D96C5F", hairline="#1FFFFFFF",
+    on_accent="#141310", danger="#D96C5F", warning="#E38B3C", hairline="#1FFFFFFF",
     chart=_CUTOUT.chart,
     chart_other="#8C877E", chart_track="#0FFFFFFF", chart_label="#141310",
     radius_panel=18, radius_row=12, radius_control=12,
@@ -132,7 +134,7 @@ _PAPER = Skin(
     nav="#E6FFFFFF", dialog="#F5FFFFFF", input_bg="#99FFFFFF",
     text="#1D1B18", text2="#5E5A54", text3="#8B857B",
     accent="#8A6A1F", accent_hover="#A5822A", accent_tint="#148A6A1F",
-    on_accent="#FFFFFF", danger="#B3463A", hairline="#1A000000",
+    on_accent="#FFFFFF", danger="#B3463A", warning="#A85A12", hairline="#1A000000",
     chart=("#8A6A1F", "#5F7A36", "#2F6F68", "#41628C",
            "#6A5691", "#8A5570", "#7A5433"),
     chart_other="#6E6558", chart_track="#0F000000", chart_label="#FFFFFF",

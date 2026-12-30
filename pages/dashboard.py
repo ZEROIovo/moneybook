@@ -4,6 +4,7 @@ pages/dashboard.py — 仪表盘（《M2-UI设计.md》v0.4 第 14 节）
 结构：
   月份 / 数据仅保存在本机
   → 本月生活费余额（56px）
+  → 生活费节奏条「今天还能花多少」（需求 v1.3 §12.3）
   → 预算 / 库存 两行指标（无卡片）
   → 本月支出构成（默认饼图，可切横向条形）
 
@@ -17,6 +18,7 @@ from datetime import date
 import flet as ft
 
 import db
+import settings
 from ui import charts, components
 from ui import skin as skin_mod
 from ui.budget_dialog import open_budget_dialog
@@ -69,6 +71,7 @@ def build(page: ft.Page):
         balance_hint,
     ], spacing=4)
 
+    rhythm_host = ft.Container()
     budget_host = ft.Container()
     inventory_host = ft.Container()
 
@@ -85,6 +88,16 @@ def build(page: ft.Page):
 
         budget_host.content = components.budget_line(
             skin, db.budget_status(month), on_set=open_budget)
+
+        # 节奏条：按 today 现算，跨天 / 跨月下次刷新自动重算（需求 v1.3 §12.3）
+        if settings.rhythm_enabled():
+            rhythm_host.content = components.rhythm_bar(
+                skin, db.rhythm_status(basis=settings.rhythm_basis()),
+                show_formula=settings.rhythm_show_formula())
+            rhythm_host.visible = True
+        else:
+            rhythm_host.content = None
+            rhythm_host.visible = False
 
         low = db.low_stock_items()
         low_color = skin.accent if low else skin.text2
@@ -112,6 +125,7 @@ def build(page: ft.Page):
     root = ft.Column(
         [header,
          balance_block,
+         rhythm_host,
          ft.ResponsiveRow([
              ft.Container(budget_host, col={"sm": 12, "md": 6}),
              ft.Container(inventory_host, col={"sm": 12, "md": 6}),
