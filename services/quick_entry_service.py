@@ -32,14 +32,21 @@ def build_context(limit_accounts=20) -> dict:
     }
 
 
-def parse_text(text) -> dict:
-    return quick_entry.parse(text, **build_context())
+def parse_text(text, category=None, account=None) -> dict:
+    return quick_entry.parse(text, **build_context(),
+                             category_override=category, account_override=account)
 
 
-def submit(text) -> dict:
-    """解析 + 落库。返回 {ok, ...}；不抛异常（文案直接给宿主 / toast）。"""
+def submit(text, category=None, account=None) -> dict:
+    """解析 + 落库。返回 {ok, ...}；不抛异常（文案直接给宿主 / toast）。
+
+    category / account：输入条 chip 的手动选择，与宿主解析用同一套覆盖口径；
+    主程序仍以这里的结果为准（宿主说了不算）。
+    """
     context = build_context()
-    parsed = quick_entry.parse(text, **context)
+    parsed = quick_entry.parse(text, **context,
+                               category_override=category,
+                               account_override=account)
     if not parsed.get("ok"):
         return {"ok": False, "error": parsed.get("error", "没读懂这句话"),
                 "parsed": parsed, "can_open_form": True}

@@ -297,8 +297,14 @@ class Host(QObject):
     # -----------------------------------------------------------
     # 提交
     # -----------------------------------------------------------
-    def _on_submit(self, text):
-        self._send({"type": "quick_entry_submit", "text": text, "ts": time.time()})
+    def _on_submit(self, payload):
+        """输入条提交：text + 可选的 chip 手动选择（category / account）。"""
+        data = {"type": "quick_entry_submit", "ts": time.time()}
+        if isinstance(payload, dict):
+            data.update(payload)
+        else:
+            data["text"] = str(payload or "")
+        self._send(data)
 
     # -----------------------------------------------------------
     # 退出

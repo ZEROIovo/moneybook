@@ -6,7 +6,10 @@ services/quick_entry.py — 全局热键快速记账：自然语言解析 + 提�
   - 只认**已存在**的分类 / 账户，未命中的词留在备注，不自动建账户（设计 §3.5）；
   - 分类缺失回落「上次分类」→「其他」；账户缺失回落「上次账户」；
   - 解析失败返回可直接展示的文案，不抛异常（宿主用来画失败态）；
-  - 300ms 内重复提交只放行一次（D11）。
+  - 300ms 内重复提交只放行一次（D11）；
+  - 输入条 chip：ChipCycle 提供 Tab 切分类/账户、↑↓ 改值的纯逻辑，手动选择以
+    category_override / account_override 的形式覆盖解析结果（同口径校验）；
+    IME 组合期间 Tab 由输入法处理，窗口层不拦截。
 
 本模块**不 import db、不 import Qt**，宿主进程（零数据库依赖）与主程序
 都可以直接使用；真正的写库由主程序 `services/quick_entry_service.py` 完成。
@@ -24,6 +27,8 @@ INCOME = "income"
 
 TYPE_TEXT = {EXPENSE: "支出", INCOME: "收入"}
 DEFAULT_CATEGORY = "其他"
+CHIP_SLOTS = ("category", "account")
+CHIP_LABELS = {"category": "分类", "account": "账户"}
 # 常见账户词：首次使用（历史里还没有）也能识别；只是 ledger.account 的文本值，
 # 不新建账户实体（设计 §3.5「不自动建账户」）。
 DEFAULT_ACCOUNTS = ("现金", "支付宝", "微信支付", "微信", "银行卡", "信用卡", "校园卡", "饭卡")
@@ -88,8 +93,120 @@ def _fail(raw: str, message: str) -> dict:
     }
 
 
+def apply_overrides(category, account, type_pool, category_override=None,
+                    account_override=None):
+    """手动选择覆盖自动结果：分类必须在该类型分类池里，账户是自由文本。"""
+    name = str(category_override or "").strip()
+    if name and (not type_pool or name in type_pool):
+        category = name
+    acc = str(account_override or "").strip()
+    if acc:
+        account = acc
+    return category, account
+
+
+# ---------------------------------------------------------------
+# chip 候选与 Tab 循环（纯逻辑，宿主与主程序共用）
+# ---------------------------------------------------------------
+
+def options_for(slot, type_=None, categories=None, accounts=None) -> list:
+    """某个 chip 的候选值：分类取当前类型的分类池，账户取历史账户 + 常见账户。"""
+    if slot == "category":
+        pool = (categories or {}).get(type_) or []
+        return [str(name) for name in pool if str(name).strip()]
+    if slot == "account":
+        merged = [str(name) for name in (accounts or []) if str(name).strip()]
+        for name in DEFAULT_ACCOUNTS:
+            if name not in merged:
+                merged.append(name)
+        return merged
+    return []
+
+
+def next_value(values, current, step=1):
+    """在候选里按 step 环绕取下一个值；current 不在候选里时返回第一个。"""
+    values = list(values or [])
+    if not values:
+        return None
+    if current not in values:
+        return values[0]
+    index = (values.index(current) + int(step or 1)) % len(values)
+    return values[index]
+
+
+class ChipCycle:
+    """输入条 chip 的 Tab / 方向键循环（纯逻辑，不依赖 Qt，便于单测）。
+
+    - tab()：在「无 → 分类 → 账户 → 无」之间切换（Shift+Tab 反向）；
+    - step()：改当前激活 chip 的值（环绕），返回 (slot, value)；
+    - selection()：手动选择，交给 parse(category_override=..., account_override=...)
+      作为覆盖值，保证「解析结果与手动选择一致」。
+    """
+
+    def __init__(self, categories=None, accounts=None):
+        self.categories = dict(categories or {})
+        self.accounts = [str(name) for name in (accounts or []) if str(name).strip()]
+        self.active = None
+        self.selected = {slot: None for slot in CHIP_SLOTS}
+
+    def set_context(self, categories=None, accounts=None):
+        self.categories = dict(categories or {})
+        self.accounts = [str(name) for name in (accounts or []) if str(name).strip()]
+
+    def options(self, slot, type_=None) -> list:
+        return options_for(slot, type_=type_, categories=self.categories,
+                           accounts=self.accounts)
+
+    def tab(self, back=False):
+        """Tab 在 分类 → 账户 → 无 之间循环；返回新的激活 chip（None 表示无）。"""
+        order = (None,) + CHIP_SLOTS
+        index = order.index(self.active) if self.active in order else 0
+        shift = -1 if back else 1
+        self.active = order[(index + shift) % len(order)]
+        return self.active
+
+    def step(self, direction=1, type_=None):
+        """改当前激活 chip 的值（环绕）；没有激活 chip / 没有候选时返回 None。"""
+        if self.active not in CHIP_SLOTS:
+            return None
+        values = self.options(self.active, type_=type_)
+        value = next_value(values, self.selected.get(self.active), direction)
+        if value is None:
+            return None
+        self.selected[self.active] = value
+        return self.active, value
+
+    def choose(self, slot, value=None, type_=None):
+        """点击 chip 时指定值；value 为空取该 chip（当前类型下）的第一个候选。"""
+        if slot not in CHIP_SLOTS:
+            return None
+        if value is None:
+            values = self.options(slot, type_=type_)
+            value = values[0] if values else None
+        self.selected[slot] = str(value) if value else None
+        if self.selected[slot]:
+            self.active = slot
+        return self.selected[slot]
+
+    def sync(self, type_=None):
+        """按最新解析结果校正：类型变了或候选没了，就丢掉失效的手动选择。"""
+        for slot in CHIP_SLOTS:
+            value = self.selected.get(slot)
+            if value and value not in self.options(slot, type_=type_):
+                self.selected[slot] = None
+
+    def selection(self) -> dict:
+        return {slot: value for slot, value in self.selected.items() if value}
+
+    def clear(self):
+        for slot in CHIP_SLOTS:
+            self.selected[slot] = None
+        self.active = None
+
+
 def parse(text, *, categories=None, accounts=None,
-          last_category=None, last_account=None, today=None) -> dict:
+          last_category=None, last_account=None, today=None,
+          category_override=None, account_override=None) -> dict:
     """把一行自然语言解析成记账字段。
 
     参数：
@@ -97,6 +214,9 @@ def parse(text, *, categories=None, accounts=None,
       accounts:   [账户名...]，来自历史记录；只做**精确命中**，不新建。
       last_category / last_account: 上次成功提交的分类/账户，用于缺失回落。
       today:      date 或 'YYYY-MM-DD'，默认当天。
+      category_override / account_override: 输入条 chip 的手动选择，优先于自动解析；
+                 分类仍要求是该类型下已存在的分类（与自动识别同口径），
+                 账户是自由文本（与 ledger.account 一致）。
 
     返回：
       成功 {ok: True, type, amount, amount_text, type_text, category, account,
@@ -178,6 +298,10 @@ def parse(text, *, categories=None, accounts=None,
             category = DEFAULT_CATEGORY
         else:
             category = type_pool[0]
+
+    # ---- 4.5 输入条 chip 的手动选择：优先于自动结果，但校验口径一致 ----
+    category, account = apply_overrides(
+        category, account, type_pool, category_override, account_override)
 
     # ---- 5. 备注 = 原文去掉金额/账户/分类/类型标记 ----
     note = _SPACE_RE.sub(" ", work).strip(_NOTE_TRIM)

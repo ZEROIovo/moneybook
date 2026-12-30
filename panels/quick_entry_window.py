@@ -7,7 +7,10 @@ panels/quick_entry_window.py — 全局热键快速记账输入条（PySide6）
   - 输入法组合中 Enter 只上屏（QInputMethodEvent.preeditString 非空即视为组合中）；
   - Enter 提交（300ms 防抖）、Esc 收起保留草稿、失焦 3 秒自动收起；
   - 提交后焦点还原到原窗口（FocusKeeper）；
-  - 解析失败只改描边 + 副行文案，不抖动、不弹窗。
+  - 解析失败只改描边 + 副行文案，不抖动、不弹窗；
+  - chip 可交互：Tab / Shift+Tab 在「分类 ↔ 账户」间切换，↑↓（或 ←→）改值，
+    点 chip 也能选中；手动选择随提交一起上报，主程序用同样的覆盖值重新解析。
+    **IME 组合期间 Tab 直接放行**（交给输入法选词），不吞键。
 
 本文件依赖 PySide6，只由 panels/host.py 导入；业务解析复用
 `services.quick_entry`（纯 Python，无 Qt/DB）。
@@ -38,8 +41,19 @@ def _font(px, weight=QFont.Normal, family=None) -> QFont:
     return f
 
 
+class _Chip(QLabel):
+    """可点击的分类 / 账户 chip（点一下即选中，Tab 也能切到）。"""
+
+    clicked = Signal()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
+
 class QuickEntryWindow(QWidget):
-    submitted = Signal(str)
+    submitted = Signal(object)
     dismissed = Signal()
 
     def __init__(self, context=None, mode="dark", parent=None):
@@ -53,6 +67,9 @@ class QuickEntryWindow(QWidget):
         self._external_error = ""
         self._parse_ok = False
         self._gate = quick_entry.SubmitGate()
+        self._cycle = quick_entry.ChipCycle()
+        self._cycle.set_context(self.context.get("categories"),
+                                self.context.get("accounts"))
         self._blur_timer = QTimer(self)
         self._blur_timer.setSingleShot(True)
         self._blur_timer.timeout.connect(self._maybe_auto_hide)
@@ -127,12 +144,16 @@ class QuickEntryWindow(QWidget):
         self.amount_label = QLabel("−¥0.00", self)
         self.amount_label.setFont(_font(17, QFont.Bold, "Consolas"))
         self.amount_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.category_chip = QLabel("", self)
-        self.account_chip = QLabel("", self)
+        self.category_chip = _Chip("", self)
+        self.account_chip = _Chip("", self)
         for w in (self.type_chip, self.category_chip, self.account_chip):
             w.setFixedHeight(24)
             w.setAlignment(Qt.AlignCenter)
             row.addWidget(w)
+        self.category_chip.clicked.connect(lambda: self._choose_chip("category"))
+        self.account_chip.clicked.connect(lambda: self._choose_chip("account"))
+        self.category_chip.setToolTip("Tab 切到账户 · ↑↓ 改分类")
+        self.account_chip.setToolTip("Tab 切回分类 · ↑↓ 改账户")
         row.addWidget(self.amount_label)
 
         self.hint_enter = QLabel("↵", self)
@@ -190,14 +211,21 @@ class QuickEntryWindow(QWidget):
         else:
             self.type_chip.setStyleSheet(self._chip_qss(c["surface2"], c["text2"]))
             self.amount_label.setStyleSheet("QLabel { color: %s; }" % c["text"])
-        for w in (self.category_chip, self.account_chip):
-            w.setStyleSheet(self._chip_qss(c["surface2"], c["text2"]))
+        for slot, widget in (("category", self.category_chip),
+                             ("account", self.account_chip)):
+            active = self._cycle.active == slot
+            widget.setStyleSheet(self._chip_qss(
+                c["accent_tint"] if active else c["surface2"],
+                c["accent"] if active else c["text2"]))
 
     # -----------------------------------------------------------
     # 上下文 / 主题
     # -----------------------------------------------------------
     def set_context(self, context=None):
         self.context = dict(context or {})
+        self._cycle.set_context(self.context.get("categories"),
+                                self.context.get("accounts"))
+        self._cycle.sync(self._parsed.get("type"))
         self._refresh_preview()
 
     def set_theme(self, mode="dark"):
@@ -227,6 +255,8 @@ class QuickEntryWindow(QWidget):
     def show_at_cursor(self, text=None, error=""):
         if text is not None:
             self.draft = text
+        else:
+            self._cycle.clear()                 # 每次重新打开不带上次的手动选择
         self._external_error = error or ""
         self._submitting = False
         self._closing_timer.stop()
@@ -266,7 +296,40 @@ class QuickEntryWindow(QWidget):
     # 解析预览
     # -----------------------------------------------------------
     def _parse(self, text):
-        return quick_entry.parse(text, **self.context)
+        """解析 + chip 手动覆盖：先取自动结果定类型，再按同口径套用覆盖值。"""
+        base = quick_entry.parse(text, **self.context)
+        self._cycle.sync(base.get("type"))
+        if not base.get("ok"):
+            return base
+        return quick_entry.parse(
+            text,
+            category_override=self._cycle.selected.get("category"),
+            account_override=self._cycle.selected.get("account"),
+            **self.context)
+
+    # -----------------------------------------------------------
+    # chip 交互（Tab 切换 / ↑↓ 改值 / 点击选中）
+    # -----------------------------------------------------------
+    def _choose_chip(self, slot):
+        """点 chip：先选中它；再点一次就轮下一个候选。"""
+        if self._cycle.active == slot:
+            self._cycle.step(1, type_=self._parsed.get("type"))
+        else:
+            self._cycle.active = slot
+            if not self._cycle.selected.get(slot):
+                self._cycle.step(1, type_=self._parsed.get("type"))
+        self._refresh_preview()
+
+    def _cycle_tab(self, back=False):
+        self._cycle.tab(back)
+        self._refresh_preview()
+        return True
+
+    def _cycle_step(self, direction):
+        if not self._cycle.step(direction, type_=self._parsed.get("type")):
+            return False
+        self._refresh_preview()
+        return True
 
     def _on_text_changed(self, text):
         self._external_error = ""
@@ -316,8 +379,14 @@ class QuickEntryWindow(QWidget):
                 error = "输入法组合中 · Enter 只上屏，不提交"
             else:
                 error = ""
-            self.secondary.setText(
-                "Enter 记账 · Esc 取消" if not error else error)
+            if error:
+                hint = error
+            elif self._cycle.active:
+                hint = "%s：↑↓ 改值 · Tab 切换 · Enter 记账" % (
+                    quick_entry.CHIP_LABELS.get(self._cycle.active, "chip"))
+            else:
+                hint = "Enter 记账 · Tab 切分类/账户 · Esc 取消"
+            self.secondary.setText(hint)
             self.secondary.setStyleSheet(
                 "QLabel { color: %s; }" % self.colors["text3"])
             self.secondary.show()
@@ -357,6 +426,19 @@ class QuickEntryWindow(QWidget):
                         return False            # 组合中 Enter 只上屏
                     self._submit()
                     return True
+                if key in (Qt.Key_Tab, Qt.Key_Backtab):
+                    if self._ime_composing:
+                        return False            # 组合中 Tab 交给输入法选词，不吞键
+                    if not self._parse_ok:
+                        return False            # 还没解析出结果：Tab 不接管
+                    back = (key == Qt.Key_Backtab
+                            or bool(event.modifiers() & Qt.ShiftModifier))
+                    return self._cycle_tab(back)
+                if self._cycle.active and key in (Qt.Key_Up, Qt.Key_Down,
+                                                  Qt.Key_Left, Qt.Key_Right):
+                    direction = -1 if key in (Qt.Key_Up, Qt.Key_Left) else 1
+                    if self._cycle_step(direction):
+                        return True
                 if key == Qt.Key_Escape:
                     self.dismiss()
                     return True
@@ -398,7 +480,9 @@ class QuickEntryWindow(QWidget):
             return
         self._submitting = True
         self.draft = text
-        self.submitted.emit(text)
+        payload = {"text": text}
+        payload.update(self._cycle.selection())   # 手动选择随提交上报（主程序同口径重算）
+        self.submitted.emit(payload)
         self._closing_timer.start(HIDE_FADE_MS)
 
     def _finish_hide(self):

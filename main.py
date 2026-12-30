@@ -257,7 +257,8 @@ def main(page: ft.Page):
         typ = msg.get("type")
         if typ == "quick_entry_submit":
             text = msg.get("text") or ""
-            result = quick_entry_service.submit(text)
+            result = quick_entry_service.submit(
+                text, category=msg.get("category"), account=msg.get("account"))
             quick_host.send({
                 "type": "entry_result",
                 "ok": bool(result.get("ok")),
