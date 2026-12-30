@@ -22,6 +22,7 @@ settings.py — MoneyBook 设置管理
   rhythm_basis     节奏条「本月剩余」口径：auto / budget / balance（默认 auto）
   rhythm_show_formula  是否显示「剩余 ÷ 天数」小字（默认 1）
   secret_*         M3 密码本一次性查看（需求 v1.3 §12.5 / ADR-013 D-4）
+  archive_*        拖入归档的体积上限、模式与撤销保留期（需求 v1.3 §12.4）
 """
 
 import json
@@ -60,6 +61,15 @@ DEFAULTS = {
     "secret_clip_clear_on_unknown": "0", # 1 = 读不到也盲清（需求 P-2 旧语义）
     "secret_auto_lock_sec": "300",       # 30–3600
     "secret_clip_guard": "",             # 仅 {token, expires_at}
+    # —— 拖入归档（需求 v1.3 §12.4）：数据层已读取，设置页 UI 另行排期 ——
+    "archive_enabled": "0",              # 总开关；默认关
+    "archive_ask_before": "1",           # 每次拖入先确认
+    "archive_mode": "copy",              # copy / move
+    "archive_max_file_mb": "200",        # 单文件上限
+    "archive_max_batch_mb": "1024",      # 单次上限
+    "archive_undo_days": "30",           # 撤销记录保留天数
+    "archive_undo_limit": "50",          # 撤销记录条数上限
+    "archive_duplicate_check": "1",      # 相同 SHA-256 提示「已归档过」
 }
 
 
@@ -345,3 +355,85 @@ def secret_auto_lock_sec():
     except (TypeError, ValueError):
         return DEFAULT_AUTO_LOCK_SEC
     return max(SECRET_AUTO_LOCK_MIN, min(SECRET_AUTO_LOCK_MAX, value))
+
+
+# ---------------------------------------------------------------
+# 拖入归档（需求 v1.3 §12.4 / ADR-013 §2.3）
+# 本轮只提供数据层读取，设置页控件另行排期。
+# ---------------------------------------------------------------
+
+ARCHIVE_MODES = ("copy", "move")
+
+
+def archive_enabled() -> bool:
+    return get_bool("archive_enabled", False)
+
+
+def set_archive_enabled(value: bool):
+    set_bool("archive_enabled", value)
+
+
+def archive_ask_before() -> bool:
+    return get_bool("archive_ask_before", True)
+
+
+def set_archive_ask_before(value: bool):
+    set_bool("archive_ask_before", value)
+
+
+def archive_mode() -> str:
+    """归档模式：copy / move；非法值回退 copy（源文件保留更安全）。"""
+    value = get("archive_mode", "copy")
+    return value if value in ARCHIVE_MODES else "copy"
+
+
+def set_archive_mode(value):
+    set_("archive_mode", value if value in ARCHIVE_MODES else "copy")
+
+
+def archive_max_file_mb() -> int:
+    """单文件上限（MB），夹到 1–2000；非法值回退 200。"""
+    value = get_int("archive_max_file_mb", 200)
+    return max(1, min(2000, value))
+
+
+def set_archive_max_file_mb(value):
+    set_int("archive_max_file_mb", max(1, min(2000, int(value))))
+
+
+def archive_max_batch_mb() -> int:
+    """单次上限（MB），夹到 1–4096 且不小于单文件上限；非法值回退 1024。"""
+    value = get_int("archive_max_batch_mb", 1024)
+    return max(archive_max_file_mb(), min(4096, value))
+
+
+def set_archive_max_batch_mb(value):
+    set_int("archive_max_batch_mb", max(1, min(4096, int(value))))
+
+
+def archive_undo_days() -> int:
+    """撤销记录保留天数，夹到 1–3650。"""
+    value = get_int("archive_undo_days", 30)
+    return max(1, min(3650, value))
+
+
+def set_archive_undo_days(value):
+    set_int("archive_undo_days", max(1, min(3650, int(value))))
+
+
+def archive_undo_limit() -> int:
+    """撤销记录条数上限，夹到 1–1000。"""
+    value = get_int("archive_undo_limit", 50)
+    return max(1, min(1000, value))
+
+
+def set_archive_undo_limit(value):
+    set_int("archive_undo_limit", max(1, min(1000, int(value))))
+
+
+def archive_duplicate_check() -> bool:
+    return get_bool("archive_duplicate_check", True)
+
+
+def set_archive_duplicate_check(value: bool):
+    set_bool("archive_duplicate_check", value)

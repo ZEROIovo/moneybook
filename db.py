@@ -27,7 +27,7 @@ import sys
 import time
 from collections import Counter
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import db_migrations
 from services import attachments as attachment_service
@@ -1130,6 +1130,535 @@ def update_bookmark(id_, **fields):
 def delete_bookmark(id_):
     with transaction() as c:
         c.execute("DELETE FROM bookmark WHERE id=?", (id_,))
+
+
+# ---------------------------------------------------------------
+# v5：待办（todo）—— 仅供仪表盘与小部件，不扩成第五模块（ADR-013 §2.3.1）
+# ---------------------------------------------------------------
+
+TODO_TEXT_MAX = 200
+TODO_FIELDS = ("text", "due_date", "done")
+
+
+def _normalize_todo_text(value):
+    text = str(value).strip() if value is not None else ""
+    if not text:
+        raise ValidationError("待办内容不能为空")
+    if len(text) > TODO_TEXT_MAX:
+        raise ValidationError("待办内容不能超过 %d 个字符" % TODO_TEXT_MAX)
+    return text
+
+
+def _parse_flag(value):
+    """布尔入参归一：接受 True/False、1/0 与 '1'/'true'/'on'。"""
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
+def add_todo(text, due_date=None):
+    """新增待办，返回 id。`due_date` 为空 = 无到期日（列表里排最后）。"""
+    text = _normalize_todo_text(text)
+    due = parse_date(due_date) if due_date not in (None, "") else None
+    with transaction() as c:
+        cur = c.execute(
+            "INSERT INTO todo(text, due_date, done, created_at, done_at) VALUES (?,?,0,?,NULL)",
+            (text, due, datetime.now().isoformat(timespec="seconds")))
+        return cur.lastrowid
+
+
+def update_todo(id_, **fields):
+    """编辑待办（text / due_date / done）；done 变化时同步 done_at。返回是否命中行。"""
+    if not fields:
+        return False
+    unknown = sorted(set(fields) - set(TODO_FIELDS))
+    if unknown:
+        raise ValidationError("不支持的字段：%s" % "、".join(unknown))
+
+    data = {}
+    for key, value in fields.items():
+        if key == "text":
+            data["text"] = _normalize_todo_text(value)
+        elif key == "due_date":
+            data["due_date"] = parse_date(value) if value not in (None, "") else None
+        else:
+            data["done"] = 1 if _parse_flag(value) else 0
+
+    with transaction() as c:
+        row = c.execute("SELECT done, done_at FROM todo WHERE id=?", (id_,)).fetchone()
+        if not row:
+            return False
+        if "done" in data:
+            if data["done"]:
+                # 重复勾选不改写首次完成时刻
+                data["done_at"] = row["done_at"] or datetime.now().isoformat(timespec="seconds")
+            else:
+                data["done_at"] = None
+        assignments = ", ".join("%s=?" % k for k in data)
+        c.execute("UPDATE todo SET %s WHERE id=?" % assignments, list(data.values()) + [id_])
+        return True
+
+
+def set_todo_done(id_, done=True):
+    """勾选 / 取消勾选；返回是否命中行。"""
+    return update_todo(id_, done=done)
+
+
+def get_todo(id_):
+    with conn() as c:
+        row = c.execute("SELECT * FROM todo WHERE id=?", (id_,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_todos(include_done=False, limit=None):
+    """待办列表：未完成按到期日升序、无到期日排最后（命中 idx_todo_open）。
+
+    limit 供仪表盘 / 小部件只取前 3 条；已完成的默认不返回。
+    """
+    sql = "SELECT * FROM todo"
+    if not include_done:
+        sql += " WHERE done = 0"
+    sql += (" ORDER BY done ASC, "
+            "CASE WHEN due_date IS NULL OR due_date = '' THEN 1 ELSE 0 END, "
+            "due_date ASC, id ASC")
+    args = []
+    if limit:
+        sql += " LIMIT ?"
+        args.append(max(1, int(limit)))
+    with conn() as c:
+        rows = c.execute(sql, args).fetchall()
+    return [dict(r) for r in rows]
+
+
+def todo_stats():
+    """待办计数：{open, done, total}（小部件「3/5」用）。"""
+    with conn() as c:
+        row = c.execute(
+            "SELECT COUNT(*) AS n, "
+            "COALESCE(SUM(CASE WHEN done = 1 THEN 1 ELSE 0 END), 0) AS d FROM todo"
+        ).fetchone()
+    total, done = int(row["n"]), int(row["d"])
+    return {"open": total - done, "done": done, "total": total}
+
+
+def delete_todo(id_):
+    with transaction() as c:
+        cur = c.execute("DELETE FROM todo WHERE id=?", (id_,))
+        return cur.rowcount > 0
+
+
+# ---------------------------------------------------------------
+# v5：收藏夹文件 / 库存附件 / 归档日志（ADR-013 §2.3.2–§2.3.5）
+#
+# 三张表只由本模块与 services/archive.py 写入：
+#   - add_bookmark_file / add_inventory_attachment 是「已有文件登记」的原子操作；
+#   - add_archive_record 是拖入归档的唯一写入口，业务记录与 archive_log **同事务**写入。
+# 相对路径统一走 services.attachments.normalize_rel()，只接受 attachments/ 下的 POSIX 路径。
+# ---------------------------------------------------------------
+
+ARCHIVE_KINDS = ("bookmark_file", "inventory_attachment")
+ARCHIVE_MODES = ("copy", "move")
+
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _normalize_sha256(value):
+    text = str(value or "").strip()
+    if not _SHA256_RE.match(text):
+        raise ValidationError("sha256 必须是 64 位十六进制字符串")
+    return text.lower()
+
+
+def _normalize_size(value):
+    if isinstance(value, bool):
+        raise ValidationError("文件大小必须是整数")
+    try:
+        size = int(value)
+    except (TypeError, ValueError):
+        raise ValidationError("文件大小必须是整数：%s" % value)
+    if size < 0:
+        raise ValidationError("文件大小不能为负")
+    return size
+
+
+def _normalize_file_name(value):
+    text = str(value).strip() if value is not None else ""
+    if not text:
+        raise ValidationError("文件名不能为空")
+    return text
+
+
+def _normalize_mime(value):
+    text = str(value).strip() if value else ""
+    return text or None
+
+
+def _normalize_archive_rel(rel):
+    normalized = attachment_service.normalize_rel(rel)
+    if normalized is None:
+        raise ValidationError("附件路径非法（必须是 attachments/ 下的相对路径）：%s" % rel)
+    return normalized
+
+
+def _normalize_item_id(value):
+    if isinstance(value, bool):
+        raise ValidationError("库存物品 ID 不合法")
+    try:
+        item_id = int(value)
+    except (TypeError, ValueError):
+        raise ValidationError("库存物品 ID 不合法：%s" % value)
+    if item_id <= 0:
+        raise ValidationError("库存物品 ID 不合法：%s" % value)
+    return item_id
+
+
+def _parse_archive_kind(value):
+    if value not in ARCHIVE_KINDS:
+        raise ValidationError("归档类型只能是 bookmark_file 或 inventory_attachment")
+    return value
+
+
+def _parse_archive_mode(value):
+    value = str(value or "").strip().lower()
+    if value not in ARCHIVE_MODES:
+        raise ValidationError("归档模式只能是 copy 或 move")
+    return value
+
+
+def _normalize_batch_id(value):
+    text = str(value or "").strip()
+    if not text:
+        raise ValidationError("batch_id 不能为空")
+    return text
+
+
+def _normalize_target_id(value):
+    if value in (None, ""):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValidationError("归档目标 ID 不合法：%s" % value)
+
+
+def _archive_now():
+    return datetime.now().isoformat(timespec="seconds")
+
+
+# ---------- 收藏夹文件 ----------
+
+BOOKMARK_FILE_FIELDS = ("title", "tags", "mime")
+
+
+def _insert_bookmark_file(c, rel, original_name, size, sha256, mime, title, tags, now):
+    cur = c.execute(
+        "INSERT INTO bookmark_file(title, rel_path, original_name, size, sha256, mime, "
+        "tags, created_at) VALUES (?,?,?,?,?,?,?,?)",
+        (_normalize_text(title), rel, original_name, size, sha256, mime,
+         normalize_tags(tags), now))
+    return cur.lastrowid
+
+
+def add_bookmark_file(rel_path, original_name, size, sha256, mime=None,
+                      title=None, tags=None):
+    """登记一条收藏夹文件记录（文件已存在于 attachments/ 下），返回 id。"""
+    values = (_normalize_archive_rel(rel_path), _normalize_file_name(original_name),
+              _normalize_size(size), _normalize_sha256(sha256), _normalize_mime(mime))
+    with transaction() as c:
+        return _insert_bookmark_file(c, values[0], values[1], values[2], values[3],
+                                     values[4], title, tags, _archive_now())
+
+
+def get_bookmark_file(id_):
+    with conn() as c:
+        row = c.execute("SELECT * FROM bookmark_file WHERE id=?", (id_,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_bookmark_files(keyword=None, tag=None, limit=None, offset=0):
+    """收藏夹「文件」视图：按创建时间倒序；keyword 匹配标题/原名/标签。"""
+    where, args = [], []
+    if keyword:
+        like = "%%%s%%" % keyword
+        where.append("(title LIKE ? OR original_name LIKE ? OR tags LIKE ?)")
+        args += [like, like, like]
+    if tag:
+        tag_text = normalize_tags(tag)
+        if tag_text:
+            where.append("(',' || REPLACE(tags, ' ', '') || ',') LIKE ?")
+            args.append("%," + tag_text + ",%")
+    sql = "SELECT * FROM bookmark_file"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY created_at DESC, id DESC"
+    if limit:
+        sql += " LIMIT ? OFFSET ?"
+        args += [int(limit), max(0, int(offset or 0))]
+    with conn() as c:
+        rows = c.execute(sql, args).fetchall()
+    return [dict(r) for r in rows]
+
+
+def update_bookmark_file(id_, **fields):
+    """编辑展示信息（title / tags / mime）；文件与校验值不可改。返回是否命中行。"""
+    if not fields:
+        return False
+    unknown = sorted(set(fields) - set(BOOKMARK_FILE_FIELDS))
+    if unknown:
+        raise ValidationError("不支持的字段：%s" % "、".join(unknown))
+    data = {}
+    for key, value in fields.items():
+        if key == "title":
+            data[key] = _normalize_text(value)
+        elif key == "tags":
+            data[key] = normalize_tags(value)
+        else:
+            data[key] = _normalize_mime(value)
+    assignments = ", ".join("%s=?" % k for k in data)
+    with transaction() as c:
+        cur = c.execute("UPDATE bookmark_file SET %s WHERE id=?" % assignments,
+                        list(data.values()) + [id_])
+        return cur.rowcount > 0
+
+
+def delete_bookmark_file(id_, delete_file=False):
+    """删除记录，返回其相对路径（无则 None）；默认保留磁盘文件。"""
+    with transaction() as c:
+        row = c.execute("SELECT rel_path FROM bookmark_file WHERE id=?", (id_,)).fetchone()
+        c.execute("DELETE FROM bookmark_file WHERE id=?", (id_,))
+    rel = row["rel_path"] if row else None
+    if rel and delete_file:
+        attachment_service.delete(rel, ATTACHMENTS_DIR)
+    return rel
+
+
+def find_bookmark_files_by_sha(sha256):
+    """按 SHA-256 查重（归档前「已归档过」提示）。"""
+    sha = _normalize_sha256(sha256)
+    with conn() as c:
+        rows = c.execute(
+            "SELECT * FROM bookmark_file WHERE sha256=? ORDER BY created_at DESC, id DESC",
+            (sha,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ---------- 库存附件 ----------
+
+def get_inventory_item(id_):
+    """读单个库存物品（归档前确认目标物品仍存在）。"""
+    with conn() as c:
+        row = c.execute("SELECT * FROM inventory WHERE id=?",
+                        (_normalize_item_id(id_),)).fetchone()
+    return dict(row) if row else None
+
+
+def _insert_inventory_attachment(c, item_id, rel, original_name, size, sha256, mime, now):
+    item_id = _normalize_item_id(item_id)
+    if not c.execute("SELECT 1 FROM inventory WHERE id=?", (item_id,)).fetchone():
+        raise ValidationError("库存物品不存在：%s" % item_id)
+    cur = c.execute(
+        "INSERT INTO inventory_attachment(item_id, rel_path, original_name, size, sha256, "
+        "mime, created_at) VALUES (?,?,?,?,?,?,?)",
+        (item_id, rel, original_name, size, sha256, mime, now))
+    return cur.lastrowid
+
+
+def add_inventory_attachment(item_id, rel_path, original_name, size, sha256, mime=None):
+    """给库存物品挂一个附件（文件已存在于 attachments/ 下），返回 id。
+
+    物品不存在时抛 ValidationError；删物品会级联删本行，但磁盘文件不删（ADR-013 §2.3.4）。
+    """
+    values = (_normalize_archive_rel(rel_path), _normalize_file_name(original_name),
+              _normalize_size(size), _normalize_sha256(sha256), _normalize_mime(mime))
+    with transaction() as c:
+        return _insert_inventory_attachment(c, item_id, values[0], values[1], values[2],
+                                            values[3], values[4], _archive_now())
+
+
+def get_inventory_attachment(id_):
+    with conn() as c:
+        row = c.execute("SELECT * FROM inventory_attachment WHERE id=?", (id_,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_inventory_attachments(item_id=None):
+    sql = "SELECT * FROM inventory_attachment"
+    args = []
+    if item_id is not None:
+        sql += " WHERE item_id = ?"
+        args.append(_normalize_item_id(item_id))
+    sql += " ORDER BY created_at DESC, id DESC"
+    with conn() as c:
+        rows = c.execute(sql, args).fetchall()
+    return [dict(r) for r in rows]
+
+
+def count_inventory_attachments(item_id):
+    with conn() as c:
+        row = c.execute("SELECT COUNT(*) AS n FROM inventory_attachment WHERE item_id=?",
+                        (_normalize_item_id(item_id),)).fetchone()
+    return int(row["n"])
+
+
+def delete_inventory_attachment(id_, delete_file=False):
+    """删除附件记录，返回其相对路径（无则 None）；默认保留磁盘文件。"""
+    with transaction() as c:
+        row = c.execute("SELECT rel_path FROM inventory_attachment WHERE id=?",
+                        (id_,)).fetchone()
+        c.execute("DELETE FROM inventory_attachment WHERE id=?", (id_,))
+    rel = row["rel_path"] if row else None
+    if rel and delete_file:
+        attachment_service.delete(rel, ATTACHMENTS_DIR)
+    return rel
+
+
+def find_inventory_attachments_by_sha(sha256):
+    sha = _normalize_sha256(sha256)
+    with conn() as c:
+        rows = c.execute(
+            "SELECT * FROM inventory_attachment WHERE sha256=? "
+            "ORDER BY created_at DESC, id DESC", (sha,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ---------- 归档日志 ----------
+
+_ARCHIVE_LOG_SELECT = (
+    "SELECT a.*, CASE a.kind "
+    "WHEN 'bookmark_file' THEN EXISTS(SELECT 1 FROM bookmark_file b WHERE b.id = a.target_id) "
+    "ELSE EXISTS(SELECT 1 FROM inventory_attachment i WHERE i.id = a.target_id) "
+    "END AS target_exists FROM archive_log a"
+)
+
+
+def add_archive_log(kind, target_id, batch_id, rel_path, original_name, size, sha256,
+                    source_path=None, mode="copy"):
+    """单独写一条归档日志（正常归档请用 add_archive_record，保证同事务）。"""
+    kind = _parse_archive_kind(kind)
+    mode = _parse_archive_mode(mode)
+    batch = _normalize_batch_id(batch_id)
+    rel = _normalize_archive_rel(rel_path)
+    name = _normalize_file_name(original_name)
+    size = _normalize_size(size)
+    sha = _normalize_sha256(sha256)
+    target_id = _normalize_target_id(target_id)
+    with transaction() as c:
+        cur = c.execute(
+            "INSERT INTO archive_log(kind, target_id, batch_id, source_path, rel_path, "
+            "original_name, size, sha256, mode, created_at, undone_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,NULL)",
+            (kind, target_id, batch, _normalize_text(source_path), rel, name, size, sha,
+             mode, _archive_now()))
+        return cur.lastrowid
+
+
+def add_archive_record(kind, rel_path, original_name, size, sha256, mime=None,
+                       batch_id=None, source_path=None, mode="copy", item_id=None,
+                       title=None, tags=None):
+    """拖入归档的唯一写入口：业务记录与 archive_log **同事务**写入。
+
+    返回 {"target_id": ..., "log_id": ...}；任一步失败整体回滚，不留半条记录。
+    """
+    kind = _parse_archive_kind(kind)
+    mode = _parse_archive_mode(mode)
+    batch = _normalize_batch_id(batch_id)
+    rel = _normalize_archive_rel(rel_path)
+    name = _normalize_file_name(original_name)
+    size = _normalize_size(size)
+    sha = _normalize_sha256(sha256)
+    mime = _normalize_mime(mime)
+    now = _archive_now()
+    with transaction() as c:
+        if kind == "bookmark_file":
+            target_id = _insert_bookmark_file(c, rel, name, size, sha, mime,
+                                              title, tags, now)
+        else:
+            if item_id in (None, ""):
+                raise ValidationError("库存附件必须指定物品")
+            target_id = _insert_inventory_attachment(c, item_id, rel, name, size, sha,
+                                                     mime, now)
+        cur = c.execute(
+            "INSERT INTO archive_log(kind, target_id, batch_id, source_path, rel_path, "
+            "original_name, size, sha256, mode, created_at, undone_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,NULL)",
+            (kind, target_id, batch, _normalize_text(source_path), rel, name, size, sha,
+             mode, now))
+        return {"target_id": target_id, "log_id": cur.lastrowid}
+
+
+def get_archive_log(id_):
+    with conn() as c:
+        row = c.execute(_ARCHIVE_LOG_SELECT + " WHERE a.id=?", (id_,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_archive_log(include_undone=False, kind=None, batch_id=None,
+                     limit=50, offset=0):
+    """归档记录：默认只看未撤销的，按时间倒序；target_exists=0 表示业务记录已删除。"""
+    where, args = [], []
+    if not include_undone:
+        where.append("a.undone_at IS NULL")
+    if kind:
+        where.append("a.kind = ?")
+        args.append(_parse_archive_kind(kind))
+    if batch_id:
+        where.append("a.batch_id = ?")
+        args.append(_normalize_batch_id(batch_id))
+    sql = _ARCHIVE_LOG_SELECT
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY a.created_at DESC, a.id DESC"
+    if limit:
+        sql += " LIMIT ? OFFSET ?"
+        args += [int(limit), max(0, int(offset or 0))]
+    with conn() as c:
+        rows = c.execute(sql, args).fetchall()
+    return [dict(r) for r in rows]
+
+
+def list_archive_batch(batch_id, include_undone=False):
+    """同一批拖入的全部日志行（整批撤销用）。"""
+    return list_archive_log(batch_id=batch_id, include_undone=include_undone, limit=None)
+
+
+def mark_archive_undone(log_id):
+    """标记单条日志已撤销；已撤销过的返回 False（幂等）。"""
+    with transaction() as c:
+        cur = c.execute(
+            "UPDATE archive_log SET undone_at=? WHERE id=? AND undone_at IS NULL",
+            (_archive_now(), log_id))
+        return cur.rowcount > 0
+
+
+def mark_batch_undone(batch_id):
+    """标记整批已撤销，返回本次新标记的行数（幂等）。"""
+    with transaction() as c:
+        cur = c.execute(
+            "UPDATE archive_log SET undone_at=? WHERE batch_id=? AND undone_at IS NULL",
+            (_archive_now(), _normalize_batch_id(batch_id)))
+        return cur.rowcount
+
+
+def purge_archive_log(days=30, keep=50, now=None):
+    """清理过期归档日志：只删日志行，不删文件、不删业务记录。
+
+    days/keep 任一 ≤0 表示该维度不限制；两者都关闭时不删任何行。
+    """
+    now = now or datetime.now()
+    clauses, args = [], []
+    if days and int(days) > 0:
+        cutoff = (now - timedelta(days=int(days))).isoformat(timespec="seconds")
+        clauses.append("created_at < ?")
+        args.append(cutoff)
+    if keep and int(keep) > 0:
+        clauses.append(
+            "id NOT IN (SELECT id FROM archive_log ORDER BY created_at DESC, id DESC LIMIT ?)")
+        args.append(int(keep))
+    if not clauses:
+        return 0
+    with transaction() as c:
+        cur = c.execute("DELETE FROM archive_log WHERE " + " OR ".join(clauses), args)
+        return cur.rowcount
 
 
 # ---------------------------------------------------------------
